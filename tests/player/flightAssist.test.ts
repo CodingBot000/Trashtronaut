@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { Vector3 } from "@babylonjs/core";
 import {
   alignmentAngleRadians,
+  emergencyBrakeForceN,
   retrogradeDirection,
   retrogradeSteering,
   trajectoryHorizonSeconds,
@@ -48,5 +49,11 @@ describe("flight assist", () => {
     expect(trajectoryHorizonSeconds(24)).toBe(2);
     const points = trajectoryPoints(Vector3.Zero(), new Vector3(0, 0, 24));
     expect(points.at(-1)?.z).toBeCloseTo(48);
+  });
+
+  it("uses full nitrogen thrust until the final non-overshooting frame", () => {
+    expect(emergencyBrakeForceN(4, 96, 1 / 60, 165)).toBe(165);
+    expect(emergencyBrakeForceN(0.01, 96, 1 / 60, 165)).toBeCloseTo(57.6);
+    expect(emergencyBrakeForceN(0, 96, 1 / 60, 165)).toBe(0);
   });
 });

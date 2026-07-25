@@ -149,7 +149,7 @@ export const COLLECTIBLES: readonly CollectibleDefinition[] = [
   },
   {
     id: "water_gun",
-    displayName: "물총",
+    displayName: "수트 질소 추진기",
     category: "small",
     shape: "capsule",
     color: "#36c6f4",
@@ -161,7 +161,7 @@ export const COLLECTIBLES: readonly CollectibleDefinition[] = [
     durability: 3,
     detachPriority: 5,
     propulsionId: "water_jet",
-    tags: ["propulsion", "tutorial"],
+    tags: ["propulsion", "tutorial", "suit-mounted"],
   },
   {
     id: "extinguisher",

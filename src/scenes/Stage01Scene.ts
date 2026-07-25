@@ -35,6 +35,7 @@ import {
   type AttachedMass,
 } from "../gameplay/attachment/AggregateMassModel";
 import {
+  isWithinAttachmentBoundary,
   checkAttachmentEligibility,
   growthTierForScore,
 } from "../gameplay/attachment/AttachmentSystem";
@@ -42,6 +43,7 @@ import { PrimitiveAssetFactory } from "../gameplay/objects/PrimitiveAssetFactory
 import { normalizeGameplayKey } from "../gameplay/player/InputBindings";
 import {
   alignmentAngleRadians,
+  emergencyBrakeForceN,
   retrogradeDirection,
   retrogradeSteering,
   trajectoryHorizonSeconds,
@@ -80,11 +82,20 @@ interface AttachedItem {
 }
 
 const BODY_MASS_KG = 90;
+const PLAYER_CAPSULE_RADIUS_M = 0.58;
+const PLAYER_CAPSULE_HALF_SEGMENT_M = 0.38;
+const ATTACHMENT_CONTACT_MARGIN_M = 0.08;
+const SUIT_THRUSTER_ID = "water_jet";
 const WORLD_LAYER = 0x0fffffff;
 const SELF_LAYER = 0x10000000;
 
 type CameraMode = "third-person" | "first-person";
 type RetrogradeMode = "idle" | "turning" | "locked";
+type EmergencyStopMode = "idle" | "turning" | "braking";
+
+const EMERGENCY_STOP_SPEED_MPS = 0.05;
+const EMERGENCY_STOP_COMPLETE_SPEED_MPS = 0.01;
+const EMERGENCY_STOP_ALIGNMENT_RADIANS = (3 * Math.PI) / 180;
 
 export class Stage01Scene implements SceneScreen {
   readonly scene: Scene;
@@ -112,6 +123,8 @@ export class Stage01Scene implements SceneScreen {
   private readonly motionDebugPanel: HTMLElement;
   private readonly cameraButton: HTMLButtonElement;
   private readonly retrogradeButton: HTMLButtonElement;
+  private readonly emergencyStopButton: HTMLButtonElement;
+  private readonly emergencyStopNotice: HTMLElement;
   private readonly flightGuideStatus: HTMLElement;
   private readonly warning: HTMLElement;
   private readonly stateMachine = new StageStateMachine();
@@ -149,6 +162,8 @@ export class Stage01Scene implements SceneScreen {
   private retrogradeMode: RetrogradeMode = "idle";
   private retrogradeTarget: Vector3 | null = null;
   private retrogradeAlignmentDeg = 180;
+  private emergencyStopMode: EmergencyStopMode = "idle";
+  private emergencyStopTarget: Vector3 | null = null;
 
   private constructor(
     engine: AbstractEngine,
@@ -187,9 +202,9 @@ export class Stage01Scene implements SceneScreen {
         mass: BODY_MASS_KG,
         friction: 0.25,
         restitution: 0.25,
-        radius: 0.58,
-        pointA: new Vector3(0, -0.38, 0),
-        pointB: new Vector3(0, 0.38, 0),
+        radius: PLAYER_CAPSULE_RADIUS_M,
+        pointA: new Vector3(0, -PLAYER_CAPSULE_HALF_SEGMENT_M, 0),
+        pointB: new Vector3(0, PLAYER_CAPSULE_HALF_SEGMENT_M, 0),
       },
       this.scene,
     );
@@ -252,6 +267,8 @@ export class Stage01Scene implements SceneScreen {
     this.motionDebugPanel = ui.motionDebug;
     this.cameraButton = ui.cameraButton;
     this.retrogradeButton = ui.retrogradeButton;
+    this.emergencyStopButton = ui.emergencyStopButton;
+    this.emergencyStopNotice = ui.emergencyStopNotice;
     this.flightGuideStatus = ui.flightGuideStatus;
     this.warning = ui.warning;
 
@@ -387,6 +404,13 @@ export class Stage01Scene implements SceneScreen {
           ? this.vectorState(this.retrogradeTarget)
           : null,
         alignmentDeg: Number(this.retrogradeAlignmentDeg.toFixed(1)),
+        emergencyStop: {
+          mode: this.emergencyStopMode,
+          controlsLocked: this.emergencyStopMode !== "idle",
+          targetDirection: this.emergencyStopTarget
+            ? this.vectorState(this.emergencyStopTarget)
+            : null,
+        },
       },
       timedEvents: {
         triggered: [...this.triggeredEvents],
@@ -440,6 +464,7 @@ export class Stage01Scene implements SceneScreen {
         id: item.definition.id,
         name: item.definition.displayName,
         localPosition: this.vectorState(item.localPosition),
+        visible: item.mesh.isEnabled(),
       })),
       nearbyFreeItems: this.freeItems
         .filter((item) => Vector3.Distance(item.mesh.position, this.player.position) < 16)
@@ -598,7 +623,7 @@ export class Stage01Scene implements SceneScreen {
     );
     exhaust.rotation.x = Math.PI / 2;
     exhaust.parent = this.player;
-    exhaust.position.set(0.65, 0, -1.55);
+    exhaust.position.set(0, 0.12, -1.65);
     const material = new StandardMaterial("exhaust-material", this.scene);
     material.disableLighting = true;
     material.emissiveColor = Color3.FromHexString("#7deaff");
@@ -851,6 +876,8 @@ export class Stage01Scene implements SceneScreen {
     motionDebug: HTMLElement;
     cameraButton: HTMLButtonElement;
     retrogradeButton: HTMLButtonElement;
+    emergencyStopButton: HTMLButtonElement;
+    emergencyStopNotice: HTMLElement;
     flightGuideStatus: HTMLElement;
     warning: HTMLElement;
   } {
@@ -864,6 +891,7 @@ export class Stage01Scene implements SceneScreen {
       <section class="mission-panel" data-objective></section>
       <aside class="motion-debug-panel" data-motion-debug></aside>
       <div class="crosshair"></div>
+      <div class="emergency-stop-notice" data-emergency-stop-notice hidden>긴급멈춤 잠시 제어불가</div>
       <div class="warning-banner" data-warning hidden></div>
       <div class="propulsion-panel" data-propulsion></div>
       <aside class="flight-assist-panel">
@@ -871,6 +899,7 @@ export class Stage01Scene implements SceneScreen {
         <div class="flight-assist-actions">
           <button class="hud-button" data-camera-mode>시점 · 3인칭 [V]</button>
           <button class="hud-button retrograde-button" data-retrograde>역분사 정렬 [R]</button>
+          <button class="hud-button emergency-stop-button" data-emergency-stop>긴급멈춤</button>
         </div>
       </aside>
     `;
@@ -917,6 +946,12 @@ export class Stage01Scene implements SceneScreen {
     const retrogradeButton = layer.querySelector<HTMLButtonElement>(
       "[data-retrograde]",
     );
+    const emergencyStopButton = layer.querySelector<HTMLButtonElement>(
+      "[data-emergency-stop]",
+    );
+    const emergencyStopNotice = layer.querySelector<HTMLElement>(
+      "[data-emergency-stop-notice]",
+    );
     const flightGuideStatus = layer.querySelector<HTMLElement>(
       "[data-flight-guide-status]",
     );
@@ -929,6 +964,8 @@ export class Stage01Scene implements SceneScreen {
       !motionDebug ||
       !cameraButton ||
       !retrogradeButton ||
+      !emergencyStopButton ||
+      !emergencyStopNotice ||
       !flightGuideStatus ||
       !warning ||
       !menu
@@ -938,13 +975,17 @@ export class Stage01Scene implements SceneScreen {
     const goMenu = (): void => void this.services.navigate("menu");
     const toggleCamera = (): void => this.toggleCameraMode();
     const toggleRetrograde = (): void => this.toggleRetrogradeAssist();
+    const beginEmergencyStop = (): void => this.beginEmergencyStop();
     menu.addEventListener("click", goMenu);
     cameraButton.addEventListener("click", toggleCamera);
     retrogradeButton.addEventListener("click", toggleRetrograde);
+    emergencyStopButton.addEventListener("click", beginEmergencyStop);
     this.disposers.push(
       () => menu.removeEventListener("click", goMenu),
       () => cameraButton.removeEventListener("click", toggleCamera),
       () => retrogradeButton.removeEventListener("click", toggleRetrograde),
+      () =>
+        emergencyStopButton.removeEventListener("click", beginEmergencyStop),
     );
     return {
       layer,
@@ -954,6 +995,8 @@ export class Stage01Scene implements SceneScreen {
       motionDebug,
       cameraButton,
       retrogradeButton,
+      emergencyStopButton,
+      emergencyStopNotice,
       flightGuideStatus,
       warning,
     };
@@ -971,6 +1014,10 @@ export class Stage01Scene implements SceneScreen {
       }
       if (key === "escape" && !event.repeat) {
         this.togglePause();
+        return;
+      }
+      if (this.emergencyStopMode !== "idle") {
+        event.preventDefault();
         return;
       }
       if (key === "r" && !event.repeat) {
@@ -998,6 +1045,10 @@ export class Stage01Scene implements SceneScreen {
       this.keys.delete(normalizeGameplayKey(event.code, event.key));
     };
     const pointerDown = (event: PointerEvent): void => {
+      if (this.emergencyStopMode !== "idle") {
+        event.preventDefault();
+        return;
+      }
       if (event.button === 0) {
         this.keys.add("mouse0");
         this.pulseRequested = true;
@@ -1017,6 +1068,7 @@ export class Stage01Scene implements SceneScreen {
     };
     const pointerMove = (event: PointerEvent): void => {
       if (
+        this.emergencyStopMode !== "idle" ||
         this.freeLookPointerId !== event.pointerId
       ) {
         return;
@@ -1059,6 +1111,7 @@ export class Stage01Scene implements SceneScreen {
       }
     };
     const wheel = (event: WheelEvent): void => {
+      if (this.emergencyStopMode !== "idle") return;
       const devices = this.propulsionItems();
       if (devices.length === 0) return;
       this.selectedDeviceIndex =
@@ -1099,6 +1152,7 @@ export class Stage01Scene implements SceneScreen {
   }
 
   private toggleCameraMode(): void {
+    if (this.emergencyStopMode !== "idle") return;
     if (this.cameraMode === "third-person") {
       this.thirdPersonCamera.detachControl();
       this.firstPersonCamera.rotation.setAll(0);
@@ -1118,6 +1172,7 @@ export class Stage01Scene implements SceneScreen {
   }
 
   private toggleRetrogradeAssist(): void {
+    if (this.emergencyStopMode !== "idle") return;
     if (this.retrogradeMode !== "idle") {
       this.cancelRetrogradeAssist("역분사 정렬을 취소했습니다.");
       return;
@@ -1147,6 +1202,57 @@ export class Stage01Scene implements SceneScreen {
     this.retrogradeTarget = null;
     this.retrogradeAlignmentDeg = 180;
     if (message) this.services.toast(message, 1800);
+    this.updateHud(true);
+  }
+
+  private beginEmergencyStop(): void {
+    if (this.emergencyStopMode !== "idle") return;
+    const suitThruster = this.attachedItems.find(
+      (item) => item.definition.propulsionId === SUIT_THRUSTER_ID,
+    );
+    if (!suitThruster) {
+      this.services.toast("수트 질소 추진기를 사용할 수 없습니다.");
+      return;
+    }
+    const target = retrogradeDirection(
+      this.playerAggregate.body.getLinearVelocity(),
+      EMERGENCY_STOP_SPEED_MPS,
+    );
+    if (!target) {
+      this.services.toast("이미 정지 상태입니다.");
+      return;
+    }
+
+    this.keys.clear();
+    this.pulseRequested = false;
+    this.freeLookPointerId = null;
+    this.canvas.classList.remove("is-free-looking");
+    this.emergencyStopMode = "turning";
+    this.emergencyStopTarget = target;
+    this.retrogradeTarget = target;
+    this.retrogradeMode = "turning";
+    this.emergencyStopNotice.hidden = false;
+    this.services.audio.setThruster(false);
+    this.services.announce(
+      "긴급멈춤을 시작합니다. 자동으로 역방향 정렬 후 질소를 분사합니다.",
+      { cue: "alert", durationMs: 3600, speak: false },
+    );
+    this.updateHud(true);
+  }
+
+  private finishEmergencyStop(): void {
+    this.emergencyStopMode = "idle";
+    this.emergencyStopTarget = null;
+    this.retrogradeMode = "idle";
+    this.retrogradeTarget = null;
+    this.retrogradeAlignmentDeg = 0;
+    this.exhaust.setEnabled(false);
+    this.services.audio.setThruster(false);
+    this.emergencyStopNotice.hidden = true;
+    this.services.announce(
+      "긴급멈춤 완료. 수동 제어를 복구합니다.",
+      { cue: "comms", durationMs: 2600, speak: false },
+    );
     this.updateHud(true);
   }
 
@@ -1232,6 +1338,10 @@ export class Stage01Scene implements SceneScreen {
   }
 
   private updateControls(deltaS: number): void {
+    if (this.emergencyStopMode !== "idle") {
+      this.updateEmergencyStop(deltaS);
+      return;
+    }
     const rotationInput = this.rotationInputState();
     const aggregate = this.aggregateMass();
     const angularVelocity = this.playerAggregate.body.getAngularVelocity();
@@ -1334,8 +1444,7 @@ export class Stage01Scene implements SceneScreen {
       device.capacity -= useS;
       device.lastUsedS = this.elapsedS;
       this.usedPropulsion.add(definition.id);
-      this.exhaust.position.copyFrom(device.localPosition);
-      this.exhaust.position.z -= 1.2;
+      this.positionExhaust(device);
       this.exhaust.setEnabled(true);
       this.services.audio.setThruster(true);
     } else if (
@@ -1356,8 +1465,7 @@ export class Stage01Scene implements SceneScreen {
       device.capacity -= 1;
       device.lastUsedS = this.elapsedS;
       this.usedPropulsion.add(definition.id);
-      this.exhaust.position.copyFrom(device.localPosition);
-      this.exhaust.position.z -= 1.2;
+      this.positionExhaust(device);
       this.exhaust.setEnabled(true);
       window.setTimeout(() => this.exhaust.setEnabled(false), 120);
       this.services.toast("꽥! 고무 오리 펄스가 덩어리를 밀었습니다.", 1200);
@@ -1377,15 +1485,112 @@ export class Stage01Scene implements SceneScreen {
     }
   }
 
+  private updateEmergencyStop(deltaS: number): void {
+    this.keys.clear();
+    this.pulseRequested = false;
+    const velocity = this.playerAggregate.body.getLinearVelocity();
+    const speed = velocity.length();
+    if (speed <= EMERGENCY_STOP_COMPLETE_SPEED_MPS) {
+      this.finishEmergencyStop();
+      return;
+    }
+
+    const target = retrogradeDirection(velocity, 0.001);
+    const suitThruster = this.attachedItems.find(
+      (item) => item.definition.propulsionId === SUIT_THRUSTER_ID,
+    );
+    const definition = suitThruster
+      ? this.deviceDefinition(suitThruster)
+      : undefined;
+    if (!target || !suitThruster || !definition) {
+      this.finishEmergencyStop();
+      return;
+    }
+
+    this.emergencyStopTarget = target;
+    this.retrogradeTarget = target;
+    const steering = retrogradeSteering(
+      this.player.getDirection(Axis.Z),
+      this.player.getDirection(Axis.Y),
+      target,
+    );
+    this.retrogradeAlignmentDeg = this.toDegrees(steering.angleRadians);
+    const angularVelocity = this.playerAggregate.body.getAngularVelocity();
+    const aligned =
+      steering.angleRadians <= EMERGENCY_STOP_ALIGNMENT_RADIANS;
+
+    if (!aligned) {
+      this.emergencyStopMode = "turning";
+      this.retrogradeMode = "turning";
+      const response = 1 - Math.exp(-9 * deltaS);
+      this.playerAggregate.body.setAngularVelocity(
+        Vector3.Lerp(angularVelocity, steering.angularVelocity, response),
+      );
+      this.exhaust.setEnabled(false);
+      this.services.audio.setThruster(false);
+      return;
+    }
+
+    this.emergencyStopMode = "braking";
+    this.retrogradeMode = "locked";
+    this.playerAggregate.body.setAngularVelocity(
+      angularVelocity.scale(Math.exp(-12 * deltaS)),
+    );
+    const forceN = emergencyBrakeForceN(
+      speed,
+      this.aggregateMass().totalMassKg,
+      deltaS,
+      definition.forceN,
+    );
+    const thrustDirection = this.player.getDirection(Axis.Z).normalize();
+    const location = Vector3.TransformCoordinates(
+      suitThruster.localPosition,
+      this.player.getWorldMatrix(),
+    );
+    this.playerAggregate.body.applyForce(
+      thrustDirection.scale(forceN),
+      location,
+    );
+    suitThruster.capacity = Math.max(
+      0,
+      suitThruster.capacity - (forceN / definition.forceN) * deltaS,
+    );
+    suitThruster.lastUsedS = this.elapsedS;
+    this.usedPropulsion.add(definition.id);
+    this.positionExhaust(suitThruster);
+    this.exhaust.setEnabled(true);
+    this.services.audio.setThruster(true);
+  }
+
   private updateFreeItems(deltaS: number): void {
     const playerVelocity = this.playerAggregate.body.getLinearVelocity();
+    const inversePlayerWorld = Matrix.Invert(
+      this.player.computeWorldMatrix(true),
+    );
     for (let index = this.freeItems.length - 1; index >= 0; index -= 1) {
       const item = this.freeItems[index];
       if (!item) continue;
       item.hazardCooldownS = Math.max(0, item.hazardCooldownS - deltaS);
-      const distance = Vector3.Distance(item.mesh.position, this.player.position);
-      const captureRadius = 0.9 + item.definition.size * 0.7;
-      if (distance > captureRadius) continue;
+      const localPosition = Vector3.TransformCoordinates(
+        item.mesh.getAbsolutePosition(),
+        inversePlayerWorld,
+      );
+      const itemRadiusM = item.definition.size * 0.62;
+      if (
+        !isWithinAttachmentBoundary(
+          {
+            pointX: localPosition.x,
+            pointY: localPosition.y,
+            pointZ: localPosition.z,
+            itemRadiusM,
+            capsuleRadiusM: PLAYER_CAPSULE_RADIUS_M,
+            capsuleHalfSegmentM: PLAYER_CAPSULE_HALF_SEGMENT_M,
+          },
+          ATTACHMENT_CONTACT_MARGIN_M,
+        )
+      ) {
+        continue;
+      }
       const relativeSpeed = item.aggregate.body
         .getLinearVelocity()
         .subtract(playerVelocity)
@@ -1441,16 +1646,31 @@ export class Stage01Scene implements SceneScreen {
       mesh.layerMask = SELF_LAYER;
     });
     const inverse = Matrix.Invert(this.player.getWorldMatrix());
-    const localPosition = Vector3.TransformCoordinates(worldPosition, inverse);
-    if (localPosition.length() < 0.72) {
-      localPosition.normalize().scaleInPlace(0.95);
-    }
+    const contactPosition = Vector3.TransformCoordinates(worldPosition, inverse);
+    const closestAxisY = Math.max(
+      -PLAYER_CAPSULE_HALF_SEGMENT_M,
+      Math.min(PLAYER_CAPSULE_HALF_SEGMENT_M, contactPosition.y),
+    );
+    const radial = contactPosition.subtract(
+      new Vector3(0, closestAxisY, 0),
+    );
+    if (radial.lengthSquared() < 0.0001) radial.set(0, 0, 1);
+    const localPosition = new Vector3(0, closestAxisY, 0).add(
+      radial
+        .normalize()
+        .scale(
+          PLAYER_CAPSULE_RADIUS_M + item.definition.size * 0.62,
+        ),
+    );
     item.mesh.position.copyFrom(localPosition);
     item.mesh.rotationQuaternion = Quaternion.RotationYawPitchRoll(
       this.attachedItems.length * 1.7,
       this.attachedItems.length * 0.9,
       0,
     );
+    const isSuitThruster =
+      item.definition.propulsionId === SUIT_THRUSTER_ID;
+    item.mesh.setEnabled(!isSuitThruster);
     const propulsion = item.definition.propulsionId
       ? PROPULSION_BY_ID.get(item.definition.propulsionId)
       : undefined;
@@ -1485,6 +1705,15 @@ export class Stage01Scene implements SceneScreen {
       this.services.audio.playCue("collect");
     }
     this.updateHud(true);
+  }
+
+  private positionExhaust(device: AttachedItem): void {
+    if (device.definition.propulsionId === SUIT_THRUSTER_ID) {
+      this.exhaust.position.set(0, 0.12, -1.65);
+      return;
+    }
+    this.exhaust.position.copyFrom(device.localPosition);
+    this.exhaust.position.z -= 1.2;
   }
 
   private detachOuterItem(): void {
@@ -1834,8 +2063,10 @@ export class Stage01Scene implements SceneScreen {
     this.cameraButton.setAttribute("aria-pressed", String(
       this.cameraMode === "first-person",
     ));
+    const emergencyActive = this.emergencyStopMode !== "idle";
+    this.cameraButton.disabled = emergencyActive;
     this.retrogradeButton.disabled =
-      devices.length === 0 || speed < 0.2;
+      emergencyActive || devices.length === 0 || speed < 0.2;
     this.retrogradeButton.classList.toggle(
       "is-turning",
       this.retrogradeMode === "turning",
@@ -1850,11 +2081,27 @@ export class Stage01Scene implements SceneScreen {
         : this.retrogradeMode === "turning"
           ? `역분사 정렬 중 · ${this.retrogradeAlignmentDeg.toFixed(0)}°`
           : "역분사 정렬 [R]";
+    this.emergencyStopButton.disabled =
+      emergencyActive || speed < EMERGENCY_STOP_SPEED_MPS;
+    this.emergencyStopButton.classList.toggle(
+      "is-active",
+      emergencyActive,
+    );
+    this.emergencyStopButton.textContent =
+      this.emergencyStopMode === "braking"
+        ? `긴급 감속 중 · ${speed.toFixed(1)}m/s`
+        : this.emergencyStopMode === "turning"
+          ? `긴급 회전 중 · ${this.retrogradeAlignmentDeg.toFixed(0)}°`
+          : "긴급멈춤";
     this.flightGuideStatus.innerHTML = `
       <span><i class="guide-swatch is-trajectory"></i>이동 예상선 · ${speed.toFixed(1)}m/s</span>
       <span><i class="guide-swatch is-thrust"></i>선택 추진기 방향</span>
       ${
-        this.retrogradeMode === "locked"
+        this.emergencyStopMode === "braking"
+          ? "<strong>EMERGENCY BRAKE · 질소 분사 중</strong>"
+          : this.emergencyStopMode === "turning"
+            ? `<strong>EMERGENCY TURN · ${this.retrogradeAlignmentDeg.toFixed(0)}°</strong>`
+            : this.retrogradeMode === "locked"
           ? "<strong>RETROGRADE LOCK · SPACE로 감속</strong>"
           : this.retrogradeMode === "turning"
             ? `<strong>역분사 정렬 ${Math.max(0, 100 - (this.retrogradeAlignmentDeg / 180) * 100).toFixed(0)}%</strong>`
@@ -1867,7 +2114,10 @@ export class Stage01Scene implements SceneScreen {
     const angularVelocity = this.playerAggregate.body.getAngularVelocity();
     const forward = this.player.getDirection(Axis.Z).normalize();
     const input = this.rotationInputState();
-    const thrustActive = this.keys.has(" ") || this.keys.has("mouse0");
+    const thrustActive =
+      this.emergencyStopMode === "braking" ||
+      this.keys.has(" ") ||
+      this.keys.has("mouse0");
     const cameraHorizontal = this.cameraMode === "third-person"
       ? this.thirdPersonCamera.alpha
       : this.firstPersonCamera.rotation.y;
@@ -1875,7 +2125,11 @@ export class Stage01Scene implements SceneScreen {
       ? this.thirdPersonCamera.beta
       : this.firstPersonCamera.rotation.x;
     const controlState =
-      this.retrogradeMode === "locked"
+      this.emergencyStopMode === "braking"
+        ? "E-STOP BRAKE"
+        : this.emergencyStopMode === "turning"
+          ? "E-STOP TURN"
+          : this.retrogradeMode === "locked"
         ? "RETRO LOCK"
         : this.retrogradeMode === "turning"
           ? "AUTO TURN"
@@ -1885,7 +2139,7 @@ export class Stage01Scene implements SceneScreen {
     this.motionDebugPanel.innerHTML = `
       <div class="motion-debug-heading">
         <span>CONTROL DEBUG</span>
-        <strong class="${input.lengthSquared() > 0 || this.retrogradeMode !== "idle" ? "is-active" : ""}">${controlState}</strong>
+        <strong class="${input.lengthSquared() > 0 || this.retrogradeMode !== "idle" || emergencyActive ? "is-active" : ""}">${controlState}</strong>
       </div>
       <div class="motion-debug-row">
         <span>INPUT P / Y / R</span>

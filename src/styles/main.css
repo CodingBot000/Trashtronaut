@@ -552,6 +552,48 @@ button {
   box-shadow: 0 0 18px rgba(93, 255, 202, 0.15);
 }
 
+.emergency-stop-button {
+  border-color: rgba(255, 100, 94, 0.62) !important;
+  color: #ffaaa6;
+}
+
+.emergency-stop-button:not(:disabled):hover,
+.emergency-stop-button.is-active {
+  background: rgba(116, 27, 29, 0.92) !important;
+  color: #fff1f0;
+  box-shadow: 0 0 20px rgba(255, 81, 74, 0.22);
+}
+
+.emergency-stop-notice {
+  position: absolute;
+  left: 50%;
+  top: calc(50% + 34px);
+  z-index: 4;
+  padding: 6px 10px;
+  border: 1px solid rgba(255, 100, 94, 0.42);
+  border-radius: 6px;
+  background: rgba(47, 8, 13, 0.72);
+  box-shadow: 0 0 18px rgba(255, 81, 74, 0.16);
+  color: #ffd3d0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  transform: translateX(-50%);
+  pointer-events: none;
+  animation: emergency-stop-blink 700ms steps(2, jump-none) infinite;
+}
+
+@keyframes emergency-stop-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.5;
+  }
+}
+
 .propulsion-current {
   display: inline-flex;
   align-items: center;

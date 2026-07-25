@@ -47,3 +47,32 @@ export const growthTierForScore = (massScore: number): number => {
   if (massScore >= 10) return 1;
   return 0;
 };
+
+export interface CapsuleAttachmentBoundary {
+  readonly pointX: number;
+  readonly pointY: number;
+  readonly pointZ: number;
+  readonly itemRadiusM: number;
+  readonly capsuleRadiusM: number;
+  readonly capsuleHalfSegmentM: number;
+}
+
+export const capsuleSurfaceGapM = (
+  boundary: CapsuleAttachmentBoundary,
+): number => {
+  const closestY = Math.max(
+    -boundary.capsuleHalfSegmentM,
+    Math.min(boundary.capsuleHalfSegmentM, boundary.pointY),
+  );
+  const axisDistance = Math.hypot(
+    boundary.pointX,
+    boundary.pointY - closestY,
+    boundary.pointZ,
+  );
+  return axisDistance - boundary.capsuleRadiusM - boundary.itemRadiusM;
+};
+
+export const isWithinAttachmentBoundary = (
+  boundary: CapsuleAttachmentBoundary,
+  contactMarginM: number,
+): boolean => capsuleSurfaceGapM(boundary) <= contactMarginM;

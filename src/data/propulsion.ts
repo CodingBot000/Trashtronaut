@@ -14,7 +14,7 @@ export interface PropulsionDefinition {
 export const PROPULSION: readonly PropulsionDefinition[] = [
   {
     id: "water_jet",
-    displayName: "물총",
+    displayName: "질소 추진기",
     mode: "continuous",
     forceN: 165,
     impulseNS: 0,

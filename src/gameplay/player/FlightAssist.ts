@@ -82,3 +82,20 @@ export const trajectoryPoints = (
     position.add(velocity.scale((horizon * index) / segments)),
   );
 };
+
+export const emergencyBrakeForceN = (
+  speedMps: number,
+  massKg: number,
+  deltaS: number,
+  maximumForceN: number,
+): number => {
+  if (
+    speedMps <= 0 ||
+    massKg <= 0 ||
+    deltaS <= 0 ||
+    maximumForceN <= 0
+  ) {
+    return 0;
+  }
+  return Math.min(maximumForceN, (massKg * speedMps) / deltaS);
+};
