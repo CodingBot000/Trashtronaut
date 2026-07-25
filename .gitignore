@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build and test output
+dist/
+output/
+coverage/
+*.tsbuildinfo
+
+# Local environment and deployment metadata
+.env
+.env.*
+!.env.example
+.vercel/
+
+# Project documentation (kept local only)
+docs/
+
+# OS and editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
