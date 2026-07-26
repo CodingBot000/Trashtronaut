@@ -8,7 +8,9 @@ import {
   ORBIT_SPAWN_RADIUS_LANES,
   computeOrbitSceneryWorldState,
   createOrbitScenerySlots,
+  orbitRecoveryAnchorOutwardScore,
   orbitSceneryRebaseNeed,
+  shouldGuaranteeNitrogenPickup,
   type OrbitBehaviorSpawnRecipe,
   type OrbitSpawnSector,
 } from "../../src/gameplay/orbitHook3d/OrbitSpawnDensity";
@@ -75,10 +77,25 @@ describe("orbit spawn-density behavior recipes", () => {
 
     expect(roles).toMatchObject({ food: 18, anchor: 6 });
     expect(archetypes).toMatchObject({
-      scrap: 9,
-      cargo: 9,
+      scrap: 8,
+      cargo: 7,
+      nitrogen: 3,
       satellite: 6,
     });
+    const nitrogenCartridges = ORBIT_BEHAVIOR_SPAWN_RECIPES.filter(
+      (recipe) => recipe.archetypeId === "nitrogen",
+    );
+    expect(nitrogenCartridges).toHaveLength(3);
+    expect(
+      nitrogenCartridges.every(
+        (recipe) =>
+          recipe.interaction === "food" &&
+          recipe.nitrogenYield === 15 &&
+          recipe.resourceYield === 1 &&
+          recipe.respawnDelaySeconds >= 18 &&
+          recipe.respawnDelaySeconds <= 25,
+      ),
+    ).toBe(true);
     expect(
       ORBIT_BEHAVIOR_SPAWN_RECIPES.filter(
         (recipe) => recipe.interaction === "anchor",
@@ -394,5 +411,64 @@ describe("orbit spawn-density scenery and screen budgets", () => {
     ).toBe(budget.screen.totalVisible.max);
     expect(Object.isFrozen(budget)).toBe(true);
     expect(Object.isFrozen(budget.screen.totalVisible)).toBe(true);
+  });
+});
+
+describe("orbit recovery spawn-director policies", () => {
+  it("guarantees a cartridge only for low fuel in the safe activity band", () => {
+    const base = {
+      fuel: 20,
+      lowFuelThreshold: 35,
+      playerRadius: 145,
+      activityRadiusMin: 125,
+      activityRadiusMax: 185,
+      dangerExposureSeconds: 0,
+      activeNitrogenInHookRange: 0,
+    };
+
+    expect(shouldGuaranteeNitrogenPickup(base)).toBe(true);
+    expect(
+      shouldGuaranteeNitrogenPickup({
+        ...base,
+        activeNitrogenInHookRange: 1,
+      }),
+    ).toBe(false);
+    expect(
+      shouldGuaranteeNitrogenPickup({
+        ...base,
+        dangerExposureSeconds: 0.1,
+      }),
+    ).toBe(false);
+    expect(
+      shouldGuaranteeNitrogenPickup({ ...base, playerRadius: 220 }),
+    ).toBe(false);
+    expect(
+      shouldGuaranteeNitrogenPickup({ ...base, fuel: 35 }),
+    ).toBe(false);
+  });
+
+  it("scores recovery anchors by their Earth-outward direction", () => {
+    const player = { x: 145, y: 0, z: 0 };
+    expect(
+      orbitRecoveryAnchorOutwardScore(player, {
+        x: 175,
+        y: 0,
+        z: 0,
+      }),
+    ).toBeCloseTo(1, 12);
+    expect(
+      orbitRecoveryAnchorOutwardScore(player, {
+        x: 145,
+        y: 0,
+        z: -30,
+      }),
+    ).toBeCloseTo(0, 12);
+    expect(
+      orbitRecoveryAnchorOutwardScore(player, {
+        x: 115,
+        y: 0,
+        z: 0,
+      }),
+    ).toBeCloseTo(-1, 12);
   });
 });

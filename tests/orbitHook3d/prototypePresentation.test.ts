@@ -26,6 +26,9 @@ describe("temporary orbit target presentation", () => {
       ORBIT_TARGET_PROTOTYPE_PRESENTATION.cargo.worldLabel,
     ).toContain("회수 화물");
     expect(
+      ORBIT_TARGET_PROTOTYPE_PRESENTATION.nitrogen.worldLabel,
+    ).toContain("N₂");
+    expect(
       ORBIT_TARGET_PROTOTYPE_PRESENTATION.satellite.worldLabel,
     ).toContain("작동 위성");
   });
@@ -41,6 +44,11 @@ describe("temporary orbit target presentation", () => {
         ORBIT_TARGET_PROTOTYPE_PRESENTATION.cargo.worldLabel,
       ),
     ).toEqual(["회수 화물", "먹이", "자원 +2"]);
+    expect(
+      splitPrototypeWorldLabel(
+        ORBIT_TARGET_PROTOTYPE_PRESENTATION.nitrogen.worldLabel,
+      ),
+    ).toEqual(["폐기 N₂ 카트리지", "먹이", "N₂ +15"]);
     expect(
       splitPrototypeWorldLabel(
         ORBIT_TARGET_PROTOTYPE_PRESENTATION.satellite.worldLabel,

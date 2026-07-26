@@ -37,9 +37,12 @@ import {
 } from "../celestial/MoonSceneryOrbit";
 import {
   addVector3,
+  advanceDangerExposure,
+  advanceNitrogenState,
   advanceOrbitMissileState,
   applyDurabilityDamage,
   attachHook,
+  calculateOrbitSafety,
   collectOrbitBody,
   computeHookForcePair,
   computeCollisionApproach,
@@ -51,23 +54,31 @@ import {
   createOrbitHookPhysicsConfig,
   DEFAULT_ORBIT_MISSILE_TUNING,
   createOrbitSimulation,
+  createNitrogenState,
   crossVector3,
   detectBodyContact,
   dotVector3,
+  evaluateNitrogenBurnAtState,
   magnitudeVector3,
+  nitrogenDeltaVRemaining,
   normalizeVector3,
   predictTrajectory,
+  refillNitrogen,
   releaseHook,
   resolveOrbitPlayerFacingState,
   scaleVector3,
   stepOrbitSimulation,
   subtractVector3,
+  type NitrogenBurnEligibility,
+  type NitrogenState,
+  type NitrogenStopReason,
   type DurabilityState,
   type HookForcePair,
   type OrbitBody3D,
   type OrbitMissileEvent,
   type OrbitMissileState,
   type OrbitPlayerFacingState,
+  type OrbitSafetySnapshot,
   type OrbitSimulationState,
   type Vector3 as PhysicsVector3,
 } from "../gameplay/orbitHook3d";
@@ -111,10 +122,12 @@ import {
 } from "../gameplay/orbitHook3d/OrbitTargetReadability";
 import {
   computeOrbitSceneryWorldState,
+  orbitRecoveryAnchorOutwardScore,
   ORBIT_BEHAVIOR_SPAWN_RECIPES,
   ORBIT_SCENERY_SLOTS,
   ORBIT_SPAWN_DENSITY_BUDGET,
   orbitSceneryRebaseNeed,
+  shouldGuaranteeNitrogenPickup,
   type OrbitBehaviorSizeClass,
   type OrbitScenerySlot,
   type OrbitSpawnSector,
@@ -148,8 +161,9 @@ const HOOK_FLIGHT_SPEED = TUNING.hook.flightSpeed;
 const HOOK_REEL_SPEED = TUNING.hook.reelSpeed;
 const HOOK_STIFFNESS = TUNING.hook.stiffness;
 const HOOK_DAMPING = TUNING.hook.damping;
+const NITROGEN_RECOVERY = TUNING.nitrogenRecovery;
 const DISPLAY_TENSION_MAX = 36;
-const DANGER_GRACE_SECONDS = 4.5;
+const DANGER_GRACE_SECONDS = NITROGEN_RECOVERY.dangerGraceSeconds;
 const TAU = Math.PI * 2;
 const DEGREES_TO_RADIANS = Math.PI / 180;
 const ORBIT_SUN_DIRECTION = new Vector3(0.7, 0.22, -0.68).normalize();
@@ -244,6 +258,7 @@ interface TargetDefinition {
   readonly spawnSector: OrbitSpawnSector;
   readonly interaction: TargetInteraction;
   readonly resourceYield: number;
+  readonly nitrogenYield: number;
   readonly respawnDelaySeconds: number;
   readonly respawnAheadRadians: number;
 }
@@ -313,6 +328,9 @@ interface CollectionSnapshot {
   readonly atS: number;
   readonly targetId: string;
   readonly resourceYield: number;
+  readonly nitrogenYield: number;
+  readonly nitrogenFuelBefore: number;
+  readonly nitrogenFuelAfter: number;
   readonly playerMassBefore: number;
   readonly playerMassAfter: number;
   readonly playerVelocityBefore: PhysicsVector3;
@@ -325,6 +343,14 @@ interface ImpactSnapshot {
   readonly sourceId: string;
   readonly approachSpeed: number;
   readonly hullAfter: number;
+}
+
+interface NitrogenEventSnapshot {
+  readonly atS: number;
+  readonly type: "started" | "stopped" | "pickup" | "blocked";
+  readonly fuel: number;
+  readonly stopReason: NitrogenStopReason | null;
+  readonly targetId?: string;
 }
 
 const COLLECTION_GOALS: Readonly<
@@ -351,6 +377,11 @@ const EXTRACTION_UNLOCK_SECONDS: Readonly<
 });
 const MISSILE_WARNING_SUPPRESS_SECONDS = 1.5;
 const MISSILE_TRAIL_SAMPLE_COUNT = 18;
+const NITROGEN_GUARANTEE_COOLDOWN_SECONDS = 8;
+const RECOVERY_ANCHOR_REBASE_COOLDOWN_SECONDS = 1.25;
+const RECOVERY_ANCHOR_MIN_OUTWARD_SCORE = 0.35;
+const RECOVERY_ANCHOR_AHEAD_RADIANS = 3 * DEGREES_TO_RADIANS;
+const NITROGEN_GUARANTEE_AHEAD_RADIANS = 8 * DEGREES_TO_RADIANS;
 
 const TARGETS: readonly TargetDefinition[] = Object.freeze(
   ORBIT_BEHAVIOR_SPAWN_RECIPES.map((recipe) =>
@@ -371,6 +402,7 @@ const TARGETS: readonly TargetDefinition[] = Object.freeze(
       spawnSector: recipe.sector,
       interaction: recipe.interaction,
       resourceYield: recipe.resourceYield,
+      nitrogenYield: recipe.nitrogenYield,
       respawnDelaySeconds: recipe.respawnDelaySeconds,
       respawnAheadRadians: recipe.respawnAheadRadians,
     }),
@@ -475,6 +507,8 @@ export class OrbitHook3DScene implements SceneScreen {
   private readonly selectionMarker: Mesh;
   private readonly feedbackPulse: Mesh;
   private readonly feedbackPulseMaterial: StandardMaterial;
+  private readonly nitrogenPlumeRoot: TransformNode;
+  private readonly nitrogenPlumeMaterial: StandardMaterial;
   private readonly collectedCargoVisuals: Mesh[] = [];
   private readonly missileVisual: TransformNode;
   private missileWarningLine: LinesMesh;
@@ -486,6 +520,11 @@ export class OrbitHook3DScene implements SceneScreen {
   private readonly missileDetonationMaterial: StandardMaterial;
   private readonly hudTelemetry: HTMLElement;
   private readonly hudHull: HTMLElement;
+  private readonly hudNitrogen: HTMLElement;
+  private readonly nitrogenFill: HTMLElement;
+  private readonly nitrogenValue: HTMLElement;
+  private readonly nitrogenDeltaV: HTMLElement;
+  private readonly nitrogenButton: HTMLButtonElement;
   private readonly telemetryPanel: HTMLElement;
   private readonly telemetryToggle: HTMLButtonElement;
   private readonly telemetryToggleLabel: HTMLElement;
@@ -576,6 +615,13 @@ export class OrbitHook3DScene implements SceneScreen {
   private sceneryRebaseCount = 0;
   private lastSceneryRebaseAtS = Number.NEGATIVE_INFINITY;
   private densityAuditAccumulatorS = 0;
+  private behaviorDirectorAccumulatorS: number =
+    ORBIT_SPAWN_DENSITY_BUDGET.auditIntervalSeconds;
+  private lastNitrogenGuaranteeAtS = Number.NEGATIVE_INFINITY;
+  private nitrogenGuaranteeCount = 0;
+  private recoveryAnchorId: string | null = null;
+  private lastRecoveryAnchorRebaseAtS = Number.NEGATIVE_INFINITY;
+  private recoveryAnchorRebaseCount = 0;
   private feedbackPulseRemainingS = 0;
   private previousRadial: PhysicsVector3 = { x: 1, y: 0, z: 0 };
   private lapProgress: OrbitLapProgress = createOrbitLapProgress();
@@ -585,6 +631,15 @@ export class OrbitHook3DScene implements SceneScreen {
     | "inner-warning"
     | "outer-warning"
     | "unbound" = "safe";
+  private orbitSafety!: OrbitSafetySnapshot;
+  private previousOrbitRisk: number | null = null;
+  private nitrogenState: NitrogenState =
+    createNitrogenState(NITROGEN_RECOVERY);
+  private nitrogenKeyboardHeld = false;
+  private nitrogenMobileHeld = false;
+  private nitrogenGamepadHeld = false;
+  private nitrogenMobilePointerId: number | null = null;
+  private lastNitrogenEvent: NitrogenEventSnapshot | null = null;
   private trail: Vector3[] = [];
   private trailSampleAccumulatorS = 0;
   private trajectoryAccumulatorS = Number.POSITIVE_INFINITY;
@@ -644,6 +699,8 @@ export class OrbitHook3DScene implements SceneScreen {
     this.playerFacing = createOrbitPlayerFacingState(
       this.playerBody().velocity,
     );
+    this.orbitSafety = this.calculateCurrentOrbitSafety(null);
+    this.previousOrbitRisk = this.orbitSafety.risk;
     this.tacticalCamera = new ArcRotateCamera(
       "orbit-hook-3d-tactical-camera",
       CAMERA_DEFAULT.alpha,
@@ -840,6 +897,38 @@ export class OrbitHook3DScene implements SceneScreen {
     this.feedbackPulse.isPickable = false;
     this.feedbackPulse.setEnabled(false);
 
+    this.nitrogenPlumeRoot = new TransformNode(
+      "orbit-3d-nitrogen-plume-root",
+      this.scene,
+    );
+    this.nitrogenPlumeRoot.rotationQuaternion = Quaternion.Identity();
+    const nitrogenPlume = MeshBuilder.CreateCylinder(
+      "orbit-3d-nitrogen-plume",
+      {
+        height: 9,
+        diameterTop: 0.45,
+        diameterBottom: 4.2,
+        tessellation: 14,
+      },
+      this.scene,
+    );
+    nitrogenPlume.parent = this.nitrogenPlumeRoot;
+    nitrogenPlume.position.z = 4.8;
+    nitrogenPlume.rotation.x = Math.PI / 2;
+    this.nitrogenPlumeMaterial = this.createMaterial(
+      "orbit-3d-nitrogen-plume-material",
+      "#b9fbff",
+      "#52eaff",
+      0.7,
+    );
+    this.nitrogenPlumeMaterial.disableLighting = true;
+    this.nitrogenPlumeMaterial.backFaceCulling = false;
+    this.nitrogenPlumeMaterial.disableDepthWrite = true;
+    nitrogenPlume.material = this.nitrogenPlumeMaterial;
+    nitrogenPlume.renderingGroupId = 2;
+    nitrogenPlume.isPickable = false;
+    this.nitrogenPlumeRoot.setEnabled(false);
+
     this.missileVisual = this.createMissileVisual();
     this.missileVisual.setEnabled(false);
     this.missileWarningLine = MeshBuilder.CreateLines(
@@ -914,6 +1003,11 @@ export class OrbitHook3DScene implements SceneScreen {
     const ui = this.buildUi();
     this.hudTelemetry = ui.telemetry;
     this.hudHull = ui.hull;
+    this.hudNitrogen = ui.nitrogen;
+    this.nitrogenFill = ui.nitrogenFill;
+    this.nitrogenValue = ui.nitrogenValue;
+    this.nitrogenDeltaV = ui.nitrogenDeltaV;
+    this.nitrogenButton = ui.nitrogenButton;
     this.telemetryPanel = ui.telemetryPanel;
     this.telemetryToggle = ui.telemetryToggle;
     this.telemetryToggleLabel = ui.telemetryToggleLabel;
@@ -964,10 +1058,159 @@ export class OrbitHook3DScene implements SceneScreen {
     return remainingOrbitSessionSeconds(this.sessionClockInput());
   }
 
+  private calculateCurrentOrbitSafety(
+    previousRisk: number | null,
+  ): OrbitSafetySnapshot {
+    const player = this.playerBody();
+    return calculateOrbitSafety({
+      position: player.position,
+      velocity: player.velocity,
+      gravityMu: PHYSICS.gravityMu,
+      earthCollisionRadius:
+        PHYSICS.earthRadius +
+        TUNING.objectScales.playerDrone.collisionRadius,
+      activityRadius: TUNING.orbit.activityRadius,
+      innerDangerRadius: TUNING.orbit.innerDangerRadius,
+      outerDangerRadius: TUNING.orbit.outerDangerRadius,
+      tuning: NITROGEN_RECOVERY,
+      previousRisk,
+    });
+  }
+
+  private nitrogenInputHeld(): boolean {
+    return (
+      this.nitrogenKeyboardHeld ||
+      this.nitrogenMobileHeld ||
+      this.nitrogenGamepadHeld
+    );
+  }
+
+  private updateGamepadNitrogenInput(): void {
+    const gamepads = navigator.getGamepads?.() ?? [];
+    const held = Array.from(gamepads).some((gamepad) => {
+      const trigger = gamepad?.buttons[6];
+      return (
+        trigger !== undefined &&
+        (trigger.pressed || trigger.value >= 0.35)
+      );
+    });
+    const started = held && !this.nitrogenGamepadHeld;
+    this.nitrogenGamepadHeld = held;
+    if (started) this.startRun();
+  }
+
+  private nitrogenEligibility(
+    safety: OrbitSafetySnapshot,
+  ): NitrogenBurnEligibility {
+    const player = this.playerBody();
+    return evaluateNitrogenBurnAtState(
+      player.position,
+      player.velocity,
+      safety,
+      PHYSICS.gravityMu,
+      NITROGEN_RECOVERY,
+      Math.min(1 / 60, PHYSICS.maxStepSeconds),
+    );
+  }
+
+  private advanceNitrogen(
+    deltaSeconds: number,
+    safety: OrbitSafetySnapshot,
+  ): number {
+    const previousPhase = this.nitrogenState.phase;
+    const result = advanceNitrogenState(this.nitrogenState, {
+      deltaSeconds,
+      inputHeld: this.nitrogenInputHeld(),
+      eligibility: this.nitrogenEligibility(safety),
+      tuning: NITROGEN_RECOVERY,
+    });
+    this.nitrogenState = result.state;
+
+    if (result.started) {
+      this.pointerHeld = false;
+      this.releaseGrapple("nitrogen-burn");
+      this.services.audio.setThruster(true);
+      this.lastNitrogenEvent = {
+        atS: this.simulation.elapsedSeconds,
+        type: "started",
+        fuel: this.nitrogenState.fuel,
+        stopReason: null,
+      };
+      this.lastTransition = "nitrogen-burn-started";
+    }
+    if (result.stopped) {
+      this.services.audio.setThruster(false);
+      this.lastNitrogenEvent = {
+        atS: this.simulation.elapsedSeconds,
+        type: "stopped",
+        fuel: this.nitrogenState.fuel,
+        stopReason: this.nitrogenState.lastStopReason,
+      };
+      this.lastTransition =
+        `nitrogen-burn-stopped:${this.nitrogenState.lastStopReason ?? "unknown"}`;
+    } else if (
+      this.nitrogenInputHeld() &&
+      this.nitrogenState.phase === "blocked" &&
+      previousPhase !== "blocked"
+    ) {
+      this.lastNitrogenEvent = {
+        atS: this.simulation.elapsedSeconds,
+        type: "blocked",
+        fuel: this.nitrogenState.fuel,
+        stopReason: this.nitrogenState.lastStopReason,
+      };
+      this.lastTransition =
+        `nitrogen-blocked:${this.nitrogenState.lastStopReason ?? "unknown"}`;
+      this.services.audio.playCue("alert");
+      this.services.toast(
+        this.nitrogenState.lastStopReason === "inner-risk"
+          ? "N₂는 내측 추락을 악화할 수 있습니다. 표시된 외향 앵커를 거세요."
+          : "현재는 N₂ 역분사가 궤도를 개선하지 않습니다.",
+        2200,
+      );
+    }
+
+    return result.appliedBurnSeconds;
+  }
+
+  private stepSimulation(
+    deltaSeconds: number,
+    nitrogenBurnSeconds: number,
+  ): void {
+    const burnSeconds = Math.min(deltaSeconds, nitrogenBurnSeconds);
+    if (burnSeconds > 0) {
+      this.simulation = stepOrbitSimulation(
+        this.simulation,
+        burnSeconds,
+        {
+          velocityOpposingAcceleration: {
+            bodyId: PLAYER_ID,
+            accelerationMagnitude: NITROGEN_RECOVERY.acceleration,
+            lowSpeedCutoff: NITROGEN_RECOVERY.lowSpeedCutoff,
+          },
+        },
+        PHYSICS,
+      );
+    }
+    const coastSeconds = deltaSeconds - burnSeconds;
+    if (coastSeconds > 1e-9) {
+      this.simulation = stepOrbitSimulation(
+        this.simulation,
+        coastSeconds,
+        {
+          reelIn:
+            this.pointerHeld && this.grappleState === "latched",
+        },
+        PHYSICS,
+      );
+    }
+  }
+
   update(deltaS: number): void {
     this.earth.update(deltaS);
     this.visualElapsedS += deltaS;
     this.updateMoonScenery();
+    this.updateGamepadNitrogenInput();
 
     if (
       this.phase === "running" &&
@@ -997,13 +1240,14 @@ export class OrbitHook3DScene implements SceneScreen {
         } else {
           this.currentTension = 0;
         }
-        const playerBeforeStep = this.playerBody();
-        this.simulation = stepOrbitSimulation(
-          this.simulation,
+        const safetyBeforeStep =
+          this.calculateCurrentOrbitSafety(this.previousOrbitRisk);
+        const nitrogenBurnSeconds = this.advanceNitrogen(
           stepS,
-          { reelIn: this.pointerHeld && this.grappleState === "latched" },
-          PHYSICS,
+          safetyBeforeStep,
         );
+        const playerBeforeStep = this.playerBody();
+        this.stepSimulation(stepS, nitrogenBurnSeconds);
         this.updateEarthDefense(
           stepS,
           playerBeforeStep,
@@ -1023,6 +1267,9 @@ export class OrbitHook3DScene implements SceneScreen {
         if (this.phase === "running") {
           this.updateOrbitProgress();
           this.updateDangerState(stepS);
+        }
+        if (this.phase === "running") {
+          this.updateRecoveryDirectors(stepS);
         }
         if (
           this.phase === "running" &&
@@ -1098,6 +1345,7 @@ export class OrbitHook3DScene implements SceneScreen {
     let inRangeBehaviorTargets = 0;
     let foodInRange = 0;
     let anchorsInRange = 0;
+    let nitrogenInRange = 0;
     for (const definition of TARGETS) {
       const body = this.bodyByIdOrNull(definition.id);
       if (body === null) continue;
@@ -1112,8 +1360,14 @@ export class OrbitHook3DScene implements SceneScreen {
         ) <= HOOK_RANGE;
       if (!inRange) continue;
       inRangeBehaviorTargets += 1;
-      if (definition.interaction === "food") foodInRange += 1;
-      else anchorsInRange += 1;
+      if (definition.interaction === "food") {
+        foodInRange += 1;
+        if (definition.visualKind === "nitrogen") {
+          nitrogenInRange += 1;
+        }
+      } else {
+        anchorsInRange += 1;
+      }
     }
     const activeScenery = [...this.sceneryVisuals.values()].filter(
       (visual) => visual.isEnabled(),
@@ -1303,6 +1557,11 @@ export class OrbitHook3DScene implements SceneScreen {
         hull: {
           current: this.durability.current,
           maximum: this.durability.maximum,
+        },
+        nitrogen: {
+          fuel: round(this.nitrogenState.fuel, 2),
+          maximum: this.nitrogenState.maxFuel,
+          phase: this.nitrogenState.phase,
         },
       },
       screenshot: {
@@ -1516,8 +1775,49 @@ export class OrbitHook3DScene implements SceneScreen {
             ? null
             : round(orbitMetrics.apoapsis, 3),
         dangerState: this.dangerState,
+        forecast: this.orbitSafety.forecast,
+        actualZone: this.orbitSafety.actualZone,
+        recoveryPhase: this.orbitSafety.recoveryPhase,
+        radialSpeed: round(this.orbitSafety.radialSpeed, 3),
+        risk: round(this.orbitSafety.risk, 3),
+        predictedBoundaryCrossingS:
+          this.orbitSafety.predictedBoundaryCrossingSeconds === null
+            ? null
+            : round(
+                this.orbitSafety.predictedBoundaryCrossingSeconds,
+                3,
+              ),
         dangerExposureS: round(this.dangerExposureS, 3),
         dangerGraceS: DANGER_GRACE_SECONDS,
+        recoveryAnchor: this.recoveryAnchorState(),
+      },
+      nitrogen: {
+        fuel: round(this.nitrogenState.fuel, 3),
+        maxFuel: this.nitrogenState.maxFuel,
+        phase: this.nitrogenState.phase,
+        inputHeld: this.nitrogenInputHeld(),
+        keyboardHeld: this.nitrogenKeyboardHeld,
+        mobileHeld: this.nitrogenMobileHeld,
+        gamepadHeld: this.nitrogenGamepadHeld,
+        continuousBurnS: round(
+          this.nitrogenState.continuousBurnSeconds,
+          3,
+        ),
+        cooldownRemainingS: round(
+          this.nitrogenState.cooldownRemainingSeconds,
+          3,
+        ),
+        remainingDeltaV: round(
+          nitrogenDeltaVRemaining(
+            this.nitrogenState,
+            NITROGEN_RECOVERY,
+          ),
+          3,
+        ),
+        lastStopReason: this.nitrogenState.lastStopReason,
+        acceleration: NITROGEN_RECOVERY.acceleration,
+        burnRatePerSecond: NITROGEN_RECOVERY.burnRatePerSecond,
+        lastEvent: this.lastNitrogenEvent,
       },
       scenery: {
         moon: {
@@ -1582,6 +1882,25 @@ export class OrbitHook3DScene implements SceneScreen {
             ORBIT_SPAWN_DENSITY_BUDGET.behavior.inHookRange,
           foodInHookRange: foodInRange,
           anchorsInHookRange: anchorsInRange,
+          nitrogenInHookRange: nitrogenInRange,
+          nitrogenGuarantee: {
+            lowFuelThreshold: NITROGEN_RECOVERY.lowFuelThreshold,
+            rebaseCount: this.nitrogenGuaranteeCount,
+            lastRebaseAtS: Number.isFinite(
+              this.lastNitrogenGuaranteeAtS,
+            )
+              ? round(this.lastNitrogenGuaranteeAtS, 3)
+              : null,
+          },
+          recoveryAnchorDirector: {
+            targetId: this.recoveryAnchorId,
+            rebaseCount: this.recoveryAnchorRebaseCount,
+            lastRebaseAtS: Number.isFinite(
+              this.lastRecoveryAnchorRebaseAtS,
+            )
+              ? round(this.lastRecoveryAnchorRebaseAtS, 3)
+              : null,
+          },
         },
         scenery: {
           active: activeScenery,
@@ -1638,6 +1957,7 @@ export class OrbitHook3DScene implements SceneScreen {
             spawnSector: definition.spawnSector,
             interaction: definition.interaction,
             resourceYield: definition.resourceYield,
+            nitrogenYield: definition.nitrogenYield,
             presentation: {
               temporaryIdentification:
                 ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED,
@@ -1685,6 +2005,7 @@ export class OrbitHook3DScene implements SceneScreen {
           spawnSector: definition.spawnSector,
           interaction: definition.interaction,
           resourceYield: definition.resourceYield,
+          nitrogenYield: definition.nitrogenYield,
           presentation: {
             temporaryIdentification:
               ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED,
@@ -1847,6 +2168,8 @@ export class OrbitHook3DScene implements SceneScreen {
         screenshot:
           "t or the screenshot button captures the held view, then opens a save/share location prompt",
         emergencyRelease: "e",
+        nitrogenRetroBurn:
+          "hold space, mobile N₂ button, or standard gamepad LT; acceleration is opposite current velocity",
         restart: "r or restart button",
         pause: "escape",
         fullscreen: "f",
@@ -1956,6 +2279,13 @@ export class OrbitHook3DScene implements SceneScreen {
     this.sceneryRebaseCount = 0;
     this.lastSceneryRebaseAtS = Number.NEGATIVE_INFINITY;
     this.densityAuditAccumulatorS = 0;
+    this.behaviorDirectorAccumulatorS =
+      ORBIT_SPAWN_DENSITY_BUDGET.auditIntervalSeconds;
+    this.lastNitrogenGuaranteeAtS = Number.NEGATIVE_INFINITY;
+    this.nitrogenGuaranteeCount = 0;
+    this.recoveryAnchorId = null;
+    this.lastRecoveryAnchorRebaseAtS = Number.NEGATIVE_INFINITY;
+    this.recoveryAnchorRebaseCount = 0;
     this.feedbackPulseRemainingS = 0;
     this.feedbackPulse.setEnabled(false);
     this.collectedCargoVisuals.forEach((cargo) =>
@@ -1968,6 +2298,17 @@ export class OrbitHook3DScene implements SceneScreen {
     this.lapProgress = createOrbitLapProgress();
     this.dangerExposureS = 0;
     this.dangerState = "safe";
+    this.previousOrbitRisk = null;
+    this.orbitSafety = this.calculateCurrentOrbitSafety(null);
+    this.previousOrbitRisk = this.orbitSafety.risk;
+    this.nitrogenState = createNitrogenState(NITROGEN_RECOVERY);
+    this.nitrogenKeyboardHeld = false;
+    this.nitrogenMobileHeld = false;
+    this.nitrogenGamepadHeld = false;
+    this.nitrogenMobilePointerId = null;
+    this.lastNitrogenEvent = null;
+    this.nitrogenPlumeRoot.setEnabled(false);
+    this.services.audio.setThruster(false);
     this.trailSampleAccumulatorS = 0;
     this.trajectoryAccumulatorS = Number.POSITIVE_INFINITY;
     const initial = toBabylon(this.playerBody().position);
@@ -2003,8 +2344,13 @@ export class OrbitHook3DScene implements SceneScreen {
       return;
     }
     this.pointerHeld = false;
+    this.nitrogenKeyboardHeld = false;
+    this.nitrogenMobileHeld = false;
+    this.nitrogenGamepadHeld = false;
+    this.nitrogenPlumeRoot.setEnabled(false);
     this.clearTouchGestureState();
     this.releaseGrapple(outcome);
+    this.services.audio.setThruster(false);
     this.phase = outcome;
     this.paused = false;
     this.modalLayer.hidden = false;
@@ -2036,51 +2382,252 @@ export class OrbitHook3DScene implements SceneScreen {
   }
 
   private updateDangerState(deltaS: number): void {
-    const player = this.playerBody();
-    const radius = magnitudeVector3(player.position);
-    const directCollisionRadius =
-      PHYSICS.earthRadius +
-      TUNING.objectScales.playerDrone.collisionRadius;
-    if (radius <= directCollisionRadius) {
+    this.orbitSafety = this.calculateCurrentOrbitSafety(
+      this.previousOrbitRisk,
+    );
+    this.previousOrbitRisk = this.orbitSafety.risk;
+    if (this.orbitSafety.actualZone === "collision") {
       this.finishRun("crashed");
       return;
     }
 
-    const metrics = calculateOrbitMetrics3D(
-      player.position,
-      player.velocity,
-      PHYSICS.gravityMu,
-    );
-    if (!metrics.bound) {
-      this.dangerState = "unbound";
-    } else if (metrics.periapsis < TUNING.orbit.innerDangerRadius) {
-      this.dangerState = "inner-warning";
-    } else if (
-      metrics.apoapsis !== null &&
-      metrics.apoapsis > TUNING.orbit.outerDangerRadius
-    ) {
-      this.dangerState = "outer-warning";
-    } else {
-      this.dangerState = "safe";
-    }
-
-    const outsideActualDanger =
-      radius < TUNING.orbit.innerDangerRadius ||
-      radius > TUNING.orbit.outerDangerRadius;
-    const insideActivityBand =
-      radius >= TUNING.orbit.activityRadius.min &&
-      radius <= TUNING.orbit.activityRadius.max;
-    if (outsideActualDanger) {
-      this.dangerExposureS += deltaS;
-    } else if (insideActivityBand) {
-      this.dangerExposureS = Math.max(
+    this.dangerState =
+      this.orbitSafety.forecast === "inner-risk"
+        ? "inner-warning"
+        : this.orbitSafety.forecast === "outer-risk"
+          ? "outer-warning"
+          : this.orbitSafety.forecast === "unbound"
+            ? "unbound"
+            : "safe";
+    const exposure = advanceDangerExposure({
+      currentExposureSeconds: this.dangerExposureS,
+      deltaSeconds: deltaS,
+      elapsedBeforeStepSeconds: Math.max(
         0,
-        this.dangerExposureS - deltaS * 2,
-      );
-    }
-    if (this.dangerExposureS >= DANGER_GRACE_SECONDS) {
+        this.simulation.elapsedSeconds - deltaS,
+      ),
+      actualZone: this.orbitSafety.actualZone,
+      recoveryPhase: this.orbitSafety.recoveryPhase,
+      radius: this.orbitSafety.radius,
+      activityRadius: TUNING.orbit.activityRadius,
+      tuning: NITROGEN_RECOVERY,
+    });
+    this.dangerExposureS = exposure.exposureSeconds;
+    if (exposure.expired) {
       this.finishRun("crashed");
     }
+  }
+
+  private updateRecoveryDirectors(deltaS: number): void {
+    this.behaviorDirectorAccumulatorS += Math.max(0, deltaS);
+    if (
+      this.behaviorDirectorAccumulatorS <
+      ORBIT_SPAWN_DENSITY_BUDGET.auditIntervalSeconds
+    ) {
+      return;
+    }
+    this.behaviorDirectorAccumulatorS = 0;
+    this.updateNitrogenPickupGuarantee();
+    this.updateRecoveryAnchorDirector();
+  }
+
+  private updateNitrogenPickupGuarantee(): void {
+    const player = this.playerBody();
+    const activeNitrogenBodies = TARGETS.flatMap((definition) => {
+      if (definition.visualKind !== "nitrogen") return [];
+      const body = this.bodyByIdOrNull(definition.id);
+      return body === null ? [] : [{ definition, body }];
+    });
+    const inHookRange = activeNitrogenBodies.filter(
+      ({ body }) =>
+        magnitudeVector3(
+          subtractVector3(body.position, player.position),
+        ) <= HOOK_RANGE,
+    ).length;
+    if (
+      this.orbitSafety.actualZone !== "nominal" ||
+      !shouldGuaranteeNitrogenPickup({
+        fuel: this.nitrogenState.fuel,
+        lowFuelThreshold: NITROGEN_RECOVERY.lowFuelThreshold,
+        playerRadius: magnitudeVector3(player.position),
+        activityRadiusMin: TUNING.orbit.activityRadius.min,
+        activityRadiusMax: TUNING.orbit.activityRadius.max,
+        dangerExposureSeconds: this.dangerExposureS,
+        activeNitrogenInHookRange: inHookRange,
+      }) ||
+      this.simulation.elapsedSeconds - this.lastNitrogenGuaranteeAtS <
+        NITROGEN_GUARANTEE_COOLDOWN_SECONDS
+    ) {
+      return;
+    }
+
+    const protectedTargetIds = new Set(
+      [
+        this.simulation.hook?.bodyBId,
+        this.pendingTargetId,
+        this.selectedTarget,
+      ].filter((id): id is string => typeof id === "string"),
+    );
+    const candidate = activeNitrogenBodies.find(
+      ({ definition, body }) => {
+        if (protectedTargetIds.has(definition.id)) return false;
+        const projection = this.projectToScreen(body.position);
+        return !projection.visible || projection.occluded;
+      },
+    );
+    if (candidate === undefined) return;
+
+    this.rebaseBehaviorTarget(
+      candidate.definition,
+      magnitudeVector3(player.position),
+      NITROGEN_GUARANTEE_AHEAD_RADIANS,
+    );
+    this.lastNitrogenGuaranteeAtS = this.simulation.elapsedSeconds;
+    this.nitrogenGuaranteeCount += 1;
+    this.lastTransition =
+      `nitrogen-guaranteed:${candidate.definition.id}`;
+  }
+
+  private updateRecoveryAnchorDirector(): void {
+    if (this.orbitSafety.forecast !== "inner-risk") {
+      this.recoveryAnchorId = null;
+      return;
+    }
+
+    const player = this.playerBody();
+    const available = TARGETS.flatMap((definition) => {
+      if (definition.interaction !== "anchor") return [];
+      const body = this.bodyByIdOrNull(definition.id);
+      if (body === null) return [];
+      const projection = this.projectToScreen(body.position);
+      return [
+        {
+          definition,
+          body,
+          distance: magnitudeVector3(
+            subtractVector3(body.position, player.position),
+          ),
+          outwardScore: orbitRecoveryAnchorOutwardScore(
+            player.position,
+            body.position,
+          ),
+          apparentRadiusPixels: this.targetApparentRadiusPixels(
+            definition,
+            body.position,
+          ),
+          visible: projection.visible && !projection.occluded,
+        },
+      ];
+    });
+    const existing = available
+      .filter(
+        (candidate) =>
+          candidate.visible &&
+          candidate.distance <= HOOK_RANGE &&
+          candidate.outwardScore >=
+            RECOVERY_ANCHOR_MIN_OUTWARD_SCORE,
+      )
+      .sort(
+        (left, right) =>
+          right.outwardScore - left.outwardScore ||
+          left.distance - right.distance,
+      )[0];
+    if (existing !== undefined) {
+      this.recoveryAnchorId = existing.definition.id;
+      return;
+    }
+
+    this.recoveryAnchorId = null;
+    if (
+      this.orbitSafety.actualZone !== "nominal" ||
+      this.simulation.elapsedSeconds -
+        this.lastRecoveryAnchorRebaseAtS <
+        RECOVERY_ANCHOR_REBASE_COOLDOWN_SECONDS
+    ) {
+      return;
+    }
+    const protectedTargetIds = new Set(
+      [
+        this.simulation.hook?.bodyBId,
+        this.pendingTargetId,
+        this.selectedTarget,
+      ].filter((id): id is string => typeof id === "string"),
+    );
+    const candidate = available
+      .filter(
+        ({ definition }) =>
+          !protectedTargetIds.has(definition.id),
+      )
+      .sort(
+        (left, right) =>
+          Number(left.visible) - Number(right.visible) ||
+          left.apparentRadiusPixels - right.apparentRadiusPixels ||
+          right.distance - left.distance,
+      )[0];
+    if (candidate === undefined) return;
+
+    this.rebaseBehaviorTarget(
+      candidate.definition,
+      magnitudeVector3(player.position) + HOOK_RANGE * 0.66,
+      RECOVERY_ANCHOR_AHEAD_RADIANS,
+    );
+    this.recoveryAnchorId = candidate.definition.id;
+    this.lastRecoveryAnchorRebaseAtS =
+      this.simulation.elapsedSeconds;
+    this.recoveryAnchorRebaseCount += 1;
+    this.lastTransition =
+      `recovery-anchor-guided:${candidate.definition.id}`;
+  }
+
+  private rebaseBehaviorTarget(
+    definition: TargetDefinition,
+    radius: number,
+    aheadRadians: number,
+  ): void {
+    const player = this.playerBody();
+    const rebased = createCircularOrbitBody(
+      {
+        id: definition.id,
+        mass: definition.mass,
+        radius,
+        angleRadians: aheadRadians,
+        orbitNormal: this.orbitalNormal(player),
+        radialDirection: player.position,
+      },
+      PHYSICS,
+    );
+    this.simulation = {
+      ...this.simulation,
+      bodies: this.simulation.bodies.map((body) =>
+        body.id === definition.id ? rebased : body,
+      ),
+    };
+  }
+
+  private recoveryAnchorState(): Record<string, unknown> | null {
+    if (this.recoveryAnchorId === null) return null;
+    const body = this.bodyByIdOrNull(this.recoveryAnchorId);
+    if (body === null) return null;
+    const player = this.playerBody();
+    return {
+      id: this.recoveryAnchorId,
+      distance: round(
+        magnitudeVector3(
+          subtractVector3(body.position, player.position),
+        ),
+        3,
+      ),
+      outwardScore: round(
+        orbitRecoveryAnchorOutwardScore(
+          player.position,
+          body.position,
+        ),
+        3,
+      ),
+      screen: this.projectionState(
+        this.projectToScreen(body.position),
+      ),
+    };
   }
 
   private updateMoonScenery(): void {
@@ -2202,6 +2749,7 @@ export class OrbitHook3DScene implements SceneScreen {
     if (target === null || definition.interaction !== "food") return;
     const playerBefore = this.playerBody();
     const now = this.simulation.elapsedSeconds;
+    const nitrogenFuelBefore = this.nitrogenState.fuel;
 
     this.pointerHeld = false;
     this.releaseGrapple("absorbed");
@@ -2220,6 +2768,19 @@ export class OrbitHook3DScene implements SceneScreen {
       : 1;
     this.lastFlowEventAtS = now;
     this.resources += definition.resourceYield;
+    if (definition.nitrogenYield > 0) {
+      this.nitrogenState = refillNitrogen(
+        this.nitrogenState,
+        definition.nitrogenYield,
+      );
+      this.lastNitrogenEvent = {
+        atS: now,
+        type: "pickup",
+        fuel: this.nitrogenState.fuel,
+        stopReason: null,
+        targetId: definition.id,
+      };
+    }
     this.collectionCount += 1;
     if (
       this.resources >= this.collectionGoal &&
@@ -2234,6 +2795,9 @@ export class OrbitHook3DScene implements SceneScreen {
       atS: now,
       targetId: definition.id,
       resourceYield: definition.resourceYield,
+      nitrogenYield: definition.nitrogenYield,
+      nitrogenFuelBefore,
+      nitrogenFuelAfter: this.nitrogenState.fuel,
       playerMassBefore: playerBefore.mass,
       playerMassAfter: playerAfter.mass,
       playerVelocityBefore: { ...playerBefore.velocity },
@@ -2250,10 +2814,19 @@ export class OrbitHook3DScene implements SceneScreen {
     this.collectedCargoVisuals.forEach((cargo, index) => {
       cargo.setEnabled(index < Math.min(6, this.collectionCount));
     });
-    this.startFeedbackPulse("#5dffca");
+    this.startFeedbackPulse(
+      definition.nitrogenYield > 0 ? "#63e8ff" : "#5dffca",
+    );
     this.services.audio.playCue("collect");
     this.services.toast(
-      `${definition.label} 흡수 · 자원 +${definition.resourceYield} · 질량 ${playerAfter.mass.toFixed(2)}×`,
+      `${definition.label} 흡수 · 자원 +${definition.resourceYield}${
+        definition.nitrogenYield > 0
+          ? ` · N₂ +${Math.min(
+              definition.nitrogenYield,
+              this.nitrogenState.fuel - nitrogenFuelBefore,
+            ).toFixed(0)}`
+          : ""
+      } · 질량 ${playerAfter.mass.toFixed(2)}×`,
       2200,
     );
 
@@ -2473,6 +3046,9 @@ export class OrbitHook3DScene implements SceneScreen {
       this.targetMarkerDistanceBands.delete(targetId);
       if (this.selectedTarget === targetId) this.selectedTarget = null;
       if (this.pendingTargetId === targetId) this.pendingTargetId = null;
+      if (this.recoveryAnchorId === targetId) {
+        this.recoveryAnchorId = null;
+      }
     }
   }
 
@@ -2548,6 +3124,7 @@ export class OrbitHook3DScene implements SceneScreen {
     this.pendingTargetId = selected;
     this.grappleState = "flying";
     this.orientPlayer();
+    this.updateNitrogenVisual();
     this.hookFlightElapsedS = 0;
     this.hookFlightStart = { ...player.position };
     this.hookFlightEnd = { ...target.position };
@@ -2901,6 +3478,47 @@ export class OrbitHook3DScene implements SceneScreen {
       Quaternion.FromLookDirectionLH(forward, up);
   }
 
+  private updateNitrogenVisual(): void {
+    const active =
+      this.phase === "running" &&
+      !this.paused &&
+      this.nitrogenState.phase === "burning";
+    if (!active) {
+      this.nitrogenPlumeRoot.setEnabled(false);
+      return;
+    }
+    const player = this.playerBody();
+    if (
+      magnitudeVector3(player.velocity) <=
+      NITROGEN_RECOVERY.lowSpeedCutoff
+    ) {
+      this.nitrogenPlumeRoot.setEnabled(false);
+      return;
+    }
+    const gasDirection = toBabylon(
+      normalizeVector3(player.velocity),
+    );
+    const outward = toBabylon(player.position).normalize();
+    let right = Vector3.Cross(outward, gasDirection);
+    if (right.lengthSquared() < 1e-6) right = Vector3.Right();
+    right.normalize();
+    const up = Vector3.Cross(gasDirection, right).normalize();
+    this.nitrogenPlumeRoot.position.copyFrom(
+      toBabylon(player.position),
+    );
+    this.nitrogenPlumeRoot.rotationQuaternion =
+      Quaternion.FromLookDirectionLH(gasDirection, up);
+    const pulse = 0.92 + Math.sin(this.visualElapsedS * 34) * 0.08;
+    this.nitrogenPlumeRoot.scaling.set(
+      pulse,
+      pulse,
+      0.9 + pulse * 0.12,
+    );
+    this.nitrogenPlumeMaterial.alpha =
+      0.62 + Math.sin(this.visualElapsedS * 41) * 0.1;
+    this.nitrogenPlumeRoot.setEnabled(true);
+  }
+
   private spinTargets(deltaS: number): void {
     TARGETS.forEach((definition, index) => {
       const visual = this.targetVisuals.get(definition.id);
@@ -3090,7 +3708,9 @@ export class OrbitHook3DScene implements SceneScreen {
           visible: false,
           occluded: false,
           focused: focusTargetId === definition.id,
-          selected: this.selectedTarget === definition.id,
+          selected:
+            this.selectedTarget === definition.id ||
+            this.recoveryAnchorId === definition.id,
           grappled: grappleTargetId === definition.id,
         };
       }
@@ -3117,7 +3737,9 @@ export class OrbitHook3DScene implements SceneScreen {
         visible: projection.visible,
         occluded: projection.occluded,
         focused: focusTargetId === definition.id,
-        selected: this.selectedTarget === definition.id,
+        selected:
+          this.selectedTarget === definition.id ||
+          this.recoveryAnchorId === definition.id,
         grappled: grappleTargetId === definition.id,
       };
     });
@@ -3156,6 +3778,9 @@ export class OrbitHook3DScene implements SceneScreen {
 
       const bodyPosition = toBabylon(body.position);
       const focused = focusTargetId === definition.id;
+      const isRecoveryAnchor =
+        this.recoveryAnchorId === definition.id &&
+        this.orbitSafety.forecast === "inner-risk";
       const markerPixelDiameter = focused
         ? TARGET_MARKER_FOCUS_PIXEL_DIAMETER
         : TARGET_MARKER_PIXEL_DIAMETER;
@@ -3172,8 +3797,18 @@ export class OrbitHook3DScene implements SceneScreen {
       });
       const bodyEnvelope =
         targetDimensions(definition).visualDiameter * 1.18;
-      const pulse =
-        focused ? 1 + Math.sin(this.visualElapsedS * 6) * 0.06 : 1;
+      const pulse = isRecoveryAnchor
+        ? 1.14 + Math.sin(this.visualElapsedS * 9) * 0.1
+        : focused
+          ? 1 + Math.sin(this.visualElapsedS * 6) * 0.06
+          : 1;
+      const markerColor = color(
+        isRecoveryAnchor
+          ? "#ff8a3d"
+          : TARGET_ROLE_COLORS[definition.interaction],
+      );
+      marker.material.diffuseColor.copyFrom(markerColor);
+      marker.material.emissiveColor.copyFrom(markerColor);
       marker.mesh.position.copyFrom(bodyPosition);
       const boundedBodyEnvelope = Math.min(
         bodyEnvelope,
@@ -3183,13 +3818,15 @@ export class OrbitHook3DScene implements SceneScreen {
         Math.max(markerWorldDiameter, boundedBodyEnvelope) * pulse,
       );
       marker.material.alpha =
-        entry.distanceBand === "in-range"
-          ? focused
-            ? 0.98
-            : 0.78
-          : focused
-            ? 0.55
-            : 0.25;
+        isRecoveryAnchor
+          ? 1
+          : entry.distanceBand === "in-range"
+            ? focused
+              ? 0.98
+              : 0.78
+            : focused
+              ? 0.55
+              : 0.25;
       marker.mesh.setEnabled(true);
       this.visibleTargetMarkerIds.add(definition.id);
       this.targetMarkerDistanceBands.set(
@@ -3200,7 +3837,11 @@ export class OrbitHook3DScene implements SceneScreen {
   }
 
   private updateLabels(): void {
-    const focusTargetId = this.focusTargetId();
+    const focusTargetId =
+      this.focusTargetId() ??
+      (this.orbitSafety.forecast === "inner-risk"
+        ? this.recoveryAnchorId
+        : null);
     if (
       !ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED ||
       focusTargetId === null
@@ -3652,7 +4293,10 @@ export class OrbitHook3DScene implements SceneScreen {
     const key =
       `${this.phase}:${this.paused}:${this.grappleState}:${targetId ?? "none"}:` +
       `${this.resources}:${this.durability.current}:${this.flowMultiplier.toFixed(1)}:` +
-      `${this.missileState.phase}:${this.timeLimitEnabled}:${this.lastTransition}`;
+      `${this.missileState.phase}:${this.timeLimitEnabled}:${this.lastTransition}:` +
+      `${this.nitrogenState.phase}:${this.nitrogenState.fuel.toFixed(1)}:` +
+      `${this.orbitSafety.forecast}:${this.orbitSafety.recoveryPhase}:${this.dangerExposureS.toFixed(2)}:` +
+      `${this.recoveryAnchorId ?? "no-recovery-anchor"}`;
     if (
       !force &&
       key === this.lastHudKey &&
@@ -3726,6 +4370,55 @@ export class OrbitHook3DScene implements SceneScreen {
       "aria-label",
       `선체 내구도 ${this.durability.current}/${this.durability.maximum}`,
     );
+    const nitrogenPercent = clamp01(
+      this.nitrogenState.fuel / this.nitrogenState.maxFuel,
+    );
+    const remainingDeltaV = nitrogenDeltaVRemaining(
+      this.nitrogenState,
+      NITROGEN_RECOVERY,
+    );
+    const nitrogenEligibility = this.nitrogenEligibility(
+      this.orbitSafety,
+    );
+    this.nitrogenFill.style.width =
+      `${(nitrogenPercent * 100).toFixed(1)}%`;
+    this.nitrogenValue.textContent =
+      `${Math.round(nitrogenPercent * 100)}%`;
+    this.nitrogenDeltaV.textContent =
+      `Δv ${remainingDeltaV.toFixed(1)} GU/s`;
+    this.hudNitrogen.classList.toggle(
+      "is-burning",
+      this.nitrogenState.phase === "burning",
+    );
+    this.hudNitrogen.classList.toggle(
+      "is-low",
+      this.nitrogenState.fuel <= 25 && this.nitrogenState.fuel > 0,
+    );
+    this.hudNitrogen.classList.toggle(
+      "is-empty",
+      this.nitrogenState.fuel <= 0,
+    );
+    this.hudNitrogen.classList.toggle(
+      "is-ready",
+      nitrogenEligibility.allowed && this.nitrogenState.fuel > 0,
+    );
+    this.hudNitrogen.classList.toggle(
+      "is-blocked",
+      this.nitrogenState.phase === "blocked",
+    );
+    this.nitrogenButton.disabled = this.nitrogenState.fuel <= 0;
+    this.nitrogenButton.setAttribute(
+      "aria-pressed",
+      String(this.nitrogenState.phase === "burning"),
+    );
+    this.nitrogenButton.setAttribute(
+      "aria-label",
+      nitrogenEligibility.allowed
+        ? `질소 역분사 가능, 연료 ${Math.round(nitrogenPercent * 100)}퍼센트`
+        : this.orbitSafety.forecast === "inner-risk"
+          ? "내측 위험에서는 질소 역분사 사용 불가, 외향 앵커 필요"
+          : `현재 질소 역분사 불필요, 연료 ${Math.round(nitrogenPercent * 100)}퍼센트`,
+    );
 
     const missileThreatActive =
       this.phase === "running" &&
@@ -3765,7 +4458,35 @@ export class OrbitHook3DScene implements SceneScreen {
             CONTACT_TOLERANCE,
           )
         : null;
-    if (this.dangerState !== "safe") {
+    const recoveryAnchorDefinition = this.recoveryAnchorId
+      ? TARGET_BY_ID.get(this.recoveryAnchorId)
+      : undefined;
+    const recoveryAnchorBody = this.recoveryAnchorId
+      ? this.bodyByIdOrNull(this.recoveryAnchorId)
+      : null;
+    const recoveryAnchorDistance =
+      recoveryAnchorBody === null
+        ? null
+        : magnitudeVector3(
+            subtractVector3(
+              recoveryAnchorBody.position,
+              player.position,
+            ),
+          );
+    if (this.nitrogenState.phase === "burning") {
+      this.hudStatus.innerHTML = `
+        <strong>N₂ 역분사 · 현재 속도 ${speed.toFixed(1)} GU/s · 연료 ${Math.round(nitrogenPercent * 100)}%</strong>
+        <span>현재 속도의 반대 방향으로 감속 중입니다. 안전 목표 궤도에서 자동 차단됩니다.</span>
+      `;
+    } else if (
+      this.orbitSafety.recoveryPhase === "committed" &&
+      this.orbitSafety.actualZone !== "nominal"
+    ) {
+      this.hudStatus.innerHTML = `
+        <strong>회수 궤도 확보 · 복귀 중 · 위험 ${this.dangerExposureS.toFixed(1)} / ${DANGER_GRACE_SECONDS.toFixed(1)}초</strong>
+        <span>위험 게이지가 동결됐습니다. 활동 띠에 돌아오면 두 배 속도로 감소합니다.</span>
+      `;
+    } else if (this.dangerState !== "safe") {
       const warning =
         this.dangerState === "inner-warning"
           ? "재진입 위험"
@@ -3774,7 +4495,13 @@ export class OrbitHook3DScene implements SceneScreen {
             : "외측 이탈 위험";
       this.hudStatus.innerHTML = `
         <strong>${warning} · ${this.dangerExposureS.toFixed(1)} / ${DANGER_GRACE_SECONDS.toFixed(1)}초</strong>
-        <span>다음 앵커를 걸어 예상 근지점·원지점을 안전 띠로 되돌리세요.</span>
+        <span>${
+          this.dangerState === "inner-warning"
+            ? recoveryAnchorDefinition && recoveryAnchorDistance !== null
+              ? `주황 점멸 ${recoveryAnchorDefinition.label} (${recoveryAnchorDistance.toFixed(0)} GU)에 갈고리를 거세요.`
+              : "N₂ 대신 바깥 방향 회수 앵커를 찾으세요."
+            : "SPACE 또는 오른쪽 N₂ 버튼을 눌러 현재 속도를 줄이세요."
+        }</span>
       `;
     } else if (warningRemainingS !== null) {
       this.hudStatus.innerHTML = `
@@ -4103,6 +4830,11 @@ export class OrbitHook3DScene implements SceneScreen {
   private buildUi(): {
     telemetry: HTMLElement;
     hull: HTMLElement;
+    nitrogen: HTMLElement;
+    nitrogenFill: HTMLElement;
+    nitrogenValue: HTMLElement;
+    nitrogenDeltaV: HTMLElement;
+    nitrogenButton: HTMLButtonElement;
     telemetryPanel: HTMLElement;
     telemetryToggle: HTMLButtonElement;
     telemetryToggleLabel: HTMLElement;
@@ -4174,6 +4906,26 @@ export class OrbitHook3DScene implements SceneScreen {
         role="status"
         aria-label="선체 내구도"
       ></div>
+      <section
+        class="orbit-hook-nitrogen"
+        data-nitrogen-panel
+        aria-label="질소 역분사 연료"
+      >
+        <div class="orbit-hook-nitrogen-readout">
+          <span>N₂</span>
+          <b data-nitrogen-value>100%</b>
+        </div>
+        <div class="orbit-hook-nitrogen-track">
+          <i data-nitrogen-fill></i>
+        </div>
+        <small data-nitrogen-delta-v>Δv 20.0 GU/s</small>
+        <button
+          type="button"
+          class="orbit-hook-nitrogen-button"
+          data-nitrogen
+          aria-pressed="false"
+        >SPACE · N₂ 역분사</button>
+      </section>
       <div class="orbit-hook-missile-alert" data-missile-alert hidden>
         <small>EARTH DEFENSE</small>
         <strong>MISSILE LOCK</strong>
@@ -4240,6 +4992,16 @@ export class OrbitHook3DScene implements SceneScreen {
 
     const telemetry = layer.querySelector<HTMLElement>("[data-telemetry]");
     const hull = layer.querySelector<HTMLElement>("[data-hull]");
+    const nitrogen =
+      layer.querySelector<HTMLElement>("[data-nitrogen-panel]");
+    const nitrogenFill =
+      layer.querySelector<HTMLElement>("[data-nitrogen-fill]");
+    const nitrogenValue =
+      layer.querySelector<HTMLElement>("[data-nitrogen-value]");
+    const nitrogenDeltaV =
+      layer.querySelector<HTMLElement>("[data-nitrogen-delta-v]");
+    const nitrogenButton =
+      layer.querySelector<HTMLButtonElement>("[data-nitrogen]");
     const telemetryPanel =
       layer.querySelector<HTMLElement>("[data-telemetry-panel]");
     const telemetryToggle =
@@ -4286,6 +5048,11 @@ export class OrbitHook3DScene implements SceneScreen {
     if (
       !telemetry ||
       !hull ||
+      !nitrogen ||
+      !nitrogenFill ||
+      !nitrogenValue ||
+      !nitrogenDeltaV ||
+      !nitrogenButton ||
       !telemetryPanel ||
       !telemetryToggle ||
       !telemetryToggleLabel ||
@@ -4340,6 +5107,40 @@ export class OrbitHook3DScene implements SceneScreen {
         this.reset();
       }
     };
+    const startNitrogenPointer = (event: PointerEvent): void => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.nitrogenMobileHeld = true;
+      this.nitrogenMobilePointerId = event.pointerId;
+      this.startRun();
+      try {
+        nitrogenButton.setPointerCapture(event.pointerId);
+      } catch {
+        // Pointer capture can be unavailable in embedded browsers.
+      }
+      this.updateHud(true);
+    };
+    const stopNitrogenPointer = (event: PointerEvent): void => {
+      if (
+        this.nitrogenMobilePointerId !== null &&
+        event.pointerId !== this.nitrogenMobilePointerId
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      this.nitrogenMobileHeld = false;
+      this.nitrogenMobilePointerId = null;
+      try {
+        if (nitrogenButton.hasPointerCapture(event.pointerId)) {
+          nitrogenButton.releasePointerCapture(event.pointerId);
+        }
+      } catch {
+        // The browser may already have released pointer capture.
+      }
+      this.updateHud(true);
+    };
     restart.addEventListener("click", restartRun);
     telemetryToggle.addEventListener("click", toggleTelemetry);
     resetCamera.addEventListener("click", restoreCamera);
@@ -4352,6 +5153,13 @@ export class OrbitHook3DScene implements SceneScreen {
     menu.addEventListener("click", goMenu);
     modalMenu.addEventListener("click", goMenu);
     modalPrimary.addEventListener("click", primaryAction);
+    nitrogenButton.addEventListener("pointerdown", startNitrogenPointer);
+    nitrogenButton.addEventListener("pointerup", stopNitrogenPointer);
+    nitrogenButton.addEventListener("pointercancel", stopNitrogenPointer);
+    nitrogenButton.addEventListener(
+      "lostpointercapture",
+      stopNitrogenPointer,
+    );
     this.disposers.push(
       () => restart.removeEventListener("click", restartRun),
       () =>
@@ -4369,11 +5177,36 @@ export class OrbitHook3DScene implements SceneScreen {
       () => menu.removeEventListener("click", goMenu),
       () => modalMenu.removeEventListener("click", goMenu),
       () => modalPrimary.removeEventListener("click", primaryAction),
+      () =>
+        nitrogenButton.removeEventListener(
+          "pointerdown",
+          startNitrogenPointer,
+        ),
+      () =>
+        nitrogenButton.removeEventListener(
+          "pointerup",
+          stopNitrogenPointer,
+        ),
+      () =>
+        nitrogenButton.removeEventListener(
+          "pointercancel",
+          stopNitrogenPointer,
+        ),
+      () =>
+        nitrogenButton.removeEventListener(
+          "lostpointercapture",
+          stopNitrogenPointer,
+        ),
     );
 
     return {
       telemetry,
       hull,
+      nitrogen,
+      nitrogenFill,
+      nitrogenValue,
+      nitrogenDeltaV,
+      nitrogenButton,
       telemetryPanel,
       telemetryToggle,
       telemetryToggleLabel,
@@ -4890,6 +5723,11 @@ export class OrbitHook3DScene implements SceneScreen {
         event.preventDefault();
         this.pointerHeld = false;
         this.releaseGrapple("emergency-cut");
+      } else if (event.code === "Space") {
+        event.preventDefault();
+        this.nitrogenKeyboardHeld = true;
+        this.startRun();
+        this.updateHud(true);
       } else if (event.code === "Enter") {
         this.startRun();
       } else if (event.code === "Escape") {
@@ -4898,13 +5736,24 @@ export class OrbitHook3DScene implements SceneScreen {
         this.togglePause();
       }
     };
+    const keyUp = (event: KeyboardEvent): void => {
+      if (event.code !== "Space") return;
+      event.preventDefault();
+      this.nitrogenKeyboardHeld = false;
+      this.updateHud(true);
+    };
     const blur = (): void => {
       this.pointerHeld = false;
+      this.nitrogenKeyboardHeld = false;
+      this.nitrogenMobileHeld = false;
+      this.nitrogenGamepadHeld = false;
+      this.nitrogenMobilePointerId = null;
       this.cameraDragging = false;
       this.cameraPointerId = null;
       this.canvas.classList.remove("is-free-looking");
       this.clearTouchGestureState();
       this.releaseGrapple("window-blur");
+      this.services.audio.setThruster(false);
     };
 
     this.canvas.addEventListener("pointermove", pointerMove);
@@ -4918,6 +5767,7 @@ export class OrbitHook3DScene implements SceneScreen {
     window.addEventListener("pointerup", pointerUp);
     window.addEventListener("pointercancel", pointerCancel);
     window.addEventListener("keydown", keyDown);
+    window.addEventListener("keyup", keyUp);
     window.addEventListener("blur", blur);
     this.disposers.push(
       () => this.canvas.removeEventListener("pointermove", pointerMove),
@@ -4932,6 +5782,7 @@ export class OrbitHook3DScene implements SceneScreen {
       () => window.removeEventListener("pointerup", pointerUp),
       () => window.removeEventListener("pointercancel", pointerCancel),
       () => window.removeEventListener("keydown", keyDown),
+      () => window.removeEventListener("keyup", keyUp),
       () => window.removeEventListener("blur", blur),
     );
   }
@@ -4940,8 +5791,14 @@ export class OrbitHook3DScene implements SceneScreen {
     if (this.phase !== "running") return;
     this.paused = !this.paused;
     this.pointerHeld = false;
+    this.nitrogenKeyboardHeld = false;
+    this.nitrogenMobileHeld = false;
+    this.nitrogenGamepadHeld = false;
+    this.nitrogenMobilePointerId = null;
+    this.nitrogenPlumeRoot.setEnabled(false);
     this.clearTouchGestureState();
     this.releaseGrapple(this.paused ? "pause" : "resume");
+    this.services.audio.setThruster(false);
     this.modalLayer.hidden = !this.paused;
     if (this.paused) {
       this.modalTitle.textContent = "일시정지";
@@ -5410,6 +6267,8 @@ export class OrbitHook3DScene implements SceneScreen {
         ? 20
         : definition.visualKind === "cargo"
           ? 16
+          : definition.visualKind === "nitrogen"
+            ? 18
           : 90;
     const visualScale = dimensions.visualDiameter / sourceDiameter;
     root.scaling.setAll(visualScale);
@@ -5461,6 +6320,39 @@ export class OrbitHook3DScene implements SceneScreen {
       strap.parent = root;
       strap.material = strapMaterial;
       strap.isPickable = false;
+    } else if (definition.visualKind === "nitrogen") {
+      const cartridge = MeshBuilder.CreateCylinder(
+        `${definition.id}-mesh`,
+        {
+          height: 18,
+          diameter: 8,
+          tessellation: 18,
+        },
+        this.scene,
+      );
+      cartridge.parent = root;
+      cartridge.material = material;
+      cartridge.isPickable = false;
+      const capMaterial = this.createMaterial(
+        `${definition.id}-cap-material`,
+        "#dffeff",
+        "#63e8ff",
+      );
+      [-6.5, 6.5].forEach((y, index) => {
+        const band = MeshBuilder.CreateTorus(
+          `${definition.id}-band-${index}`,
+          {
+            diameter: 8.8,
+            thickness: 1.1,
+            tessellation: 20,
+          },
+          this.scene,
+        );
+        band.parent = root;
+        band.position.y = y;
+        band.material = capMaterial;
+        band.isPickable = false;
+      });
     } else {
       const core = MeshBuilder.CreateBox(
         `${definition.id}-core`,

@@ -6,7 +6,11 @@ const UINT32_RANGE = 0x1_0000_0000;
 
 export type OrbitSpawnRole = "food" | "anchor";
 export type OrbitSpawnSector = "hookable" | "approach" | "horizon";
-export type OrbitSpawnArchetypeId = "scrap" | "cargo" | "satellite";
+export type OrbitSpawnArchetypeId =
+  | "scrap"
+  | "cargo"
+  | "nitrogen"
+  | "satellite";
 export type OrbitSpawnVisualKind = OrbitSpawnArchetypeId;
 export type OrbitBehaviorSizeClass = "small" | "medium" | "large";
 export type OrbitScenerySizeClass =
@@ -22,6 +26,7 @@ export interface OrbitSpawnArchetype {
   readonly interaction: OrbitSpawnRole;
   readonly mass: number;
   readonly resourceYield: number;
+  readonly nitrogenYield: number;
   readonly respawnDelaySeconds: number;
   readonly visualKind: OrbitSpawnVisualKind;
   readonly scaleId: Exclude<OrbitObjectScaleId, "playerDrone">;
@@ -38,6 +43,7 @@ export interface OrbitBehaviorSpawnRecipe {
   readonly interaction: OrbitSpawnRole;
   readonly mass: number;
   readonly resourceYield: number;
+  readonly nitrogenYield: number;
   readonly respawnDelaySeconds: number;
   readonly visualKind: OrbitSpawnVisualKind;
   readonly scaleId: Exclude<OrbitObjectScaleId, "playerDrone">;
@@ -86,6 +92,16 @@ export interface OrbitSceneryRebaseInput {
   readonly visibleBehaviorTargets: number;
   readonly visibleScenery: number;
   readonly totalVisibleMinimum: number;
+}
+
+export interface OrbitNitrogenGuaranteeInput {
+  readonly fuel: number;
+  readonly lowFuelThreshold: number;
+  readonly playerRadius: number;
+  readonly activityRadiusMin: number;
+  readonly activityRadiusMax: number;
+  readonly dangerExposureSeconds: number;
+  readonly activeNitrogenInHookRange: number;
 }
 
 export interface OrbitVisibleCountBudget {
@@ -164,6 +180,7 @@ export const ORBIT_SPAWN_ARCHETYPES: Readonly<
     interaction: "food",
     mass: 0.25,
     resourceYield: 1,
+    nitrogenYield: 0,
     respawnDelaySeconds: 2.5,
     visualKind: "scrap",
     scaleId: "smallScrap",
@@ -176,9 +193,23 @@ export const ORBIT_SPAWN_ARCHETYPES: Readonly<
     interaction: "food",
     mass: 1,
     resourceYield: 2,
+    nitrogenYield: 0,
     respawnDelaySeconds: 4,
     visualKind: "cargo",
     scaleId: "cargo",
+    fallbackColor: "#63e8ff",
+  }),
+  nitrogen: Object.freeze({
+    id: "nitrogen",
+    label: "폐기 질소 카트리지",
+    shortLabel: "N₂ 카트리지 · 먹이 · N₂ +15",
+    interaction: "food",
+    mass: 0.25,
+    resourceYield: 1,
+    nitrogenYield: 15,
+    respawnDelaySeconds: 21.5,
+    visualKind: "nitrogen",
+    scaleId: "smallScrap",
     fallbackColor: "#63e8ff",
   }),
   satellite: Object.freeze({
@@ -188,6 +219,7 @@ export const ORBIT_SPAWN_ARCHETYPES: Readonly<
     interaction: "anchor",
     mass: 6,
     resourceYield: 0,
+    nitrogenYield: 0,
     respawnDelaySeconds: 0,
     visualKind: "satellite",
     scaleId: "largeSatellite",
@@ -249,7 +281,7 @@ const BEHAVIOR_SPAWN_BLUEPRINTS: readonly BehaviorSpawnBlueprint[] =
     },
     {
       id: "orbit-scrap-hook-06",
-      archetypeId: "scrap",
+      archetypeId: "nitrogen",
       sector: "hookable",
       radius: 156,
       aheadAngleDegrees: 13,
@@ -315,7 +347,7 @@ const BEHAVIOR_SPAWN_BLUEPRINTS: readonly BehaviorSpawnBlueprint[] =
     },
     {
       id: "orbit-cargo-approach-08",
-      archetypeId: "cargo",
+      archetypeId: "nitrogen",
       sector: "approach",
       radius: 156,
       aheadAngleDegrees: 32,
@@ -341,7 +373,7 @@ const BEHAVIOR_SPAWN_BLUEPRINTS: readonly BehaviorSpawnBlueprint[] =
     // Horizon choices: six foods and two anchors.
     {
       id: "orbit-cargo-horizon-01",
-      archetypeId: "cargo",
+      archetypeId: "nitrogen",
       sector: "horizon",
       radius: 145,
       aheadAngleDegrees: 38,
@@ -419,7 +451,23 @@ const BEHAVIOR_SIZE_MULTIPLIERS: Readonly<
 > = Object.freeze({
   scrap: Object.freeze([0.42, 0.48, 0.54, 0.6, 0.68, 0.76, 0.86, 0.98, 1.16]),
   cargo: Object.freeze([0.38, 0.43, 0.48, 0.54, 0.6, 0.66, 0.73, 0.9, 1.1]),
+  nitrogen: Object.freeze([0.65, 0.8, 0.95]),
   satellite: Object.freeze([0.92, 0.32, 0.35, 0.42, 0.5, 0.56]),
+});
+
+const STABLE_MEDIUM_BEHAVIOR_IDS = new Set([
+  "orbit-cargo-horizon-06",
+  "orbit-cargo-horizon-08",
+  "orbit-satellite-approach-10",
+  "orbit-satellite-horizon-03",
+  "orbit-satellite-horizon-07",
+]);
+
+const STABLE_SIZE_MULTIPLIER_OVERRIDES: Readonly<
+  Record<string, number>
+> = Object.freeze({
+  "orbit-cargo-horizon-06": 0.9,
+  "orbit-cargo-horizon-08": 1.1,
 });
 
 const behaviorSizeFor = (
@@ -434,6 +482,7 @@ const behaviorSizeFor = (
       (candidate) => candidate.archetypeId === blueprint.archetypeId,
     ).length - 1;
   const sizeMultiplier =
+    STABLE_SIZE_MULTIPLIER_OVERRIDES[blueprint.id] ??
     BEHAVIOR_SIZE_MULTIPLIERS[blueprint.archetypeId][archetypeIndex];
   if (sizeMultiplier === undefined) {
     throw new Error(
@@ -441,17 +490,11 @@ const behaviorSizeFor = (
     );
   }
   const sizeClass: OrbitBehaviorSizeClass =
-    blueprint.archetypeId === "scrap"
-      ? "small"
-      : blueprint.archetypeId === "cargo"
-        ? archetypeIndex < 7
-          ? "small"
-          : "medium"
-        : blueprint.id === "heavy-satellite-3d"
-          ? "large"
-          : archetypeIndex <= 2
-            ? "small"
-            : "medium";
+    blueprint.id === "heavy-satellite-3d"
+      ? "large"
+      : STABLE_MEDIUM_BEHAVIOR_IDS.has(blueprint.id)
+        ? "medium"
+        : "small";
   return Object.freeze({ sizeClass, sizeMultiplier });
 };
 
@@ -471,6 +514,7 @@ const behaviorRecipeFromBlueprint = (
     interaction: archetype.interaction,
     mass: archetype.mass,
     resourceYield: archetype.resourceYield,
+    nitrogenYield: archetype.nitrogenYield,
     respawnDelaySeconds: archetype.respawnDelaySeconds,
     visualKind: archetype.visualKind,
     scaleId: archetype.scaleId,
@@ -633,6 +677,61 @@ export const orbitSceneryRebaseNeed = (
         input.visibleBehaviorTargets -
         input.visibleScenery,
     ),
+  );
+};
+
+/**
+ * Low-fuel assistance is limited to the ordinary activity band. It never
+ * follows a player into actual danger and never adds another cartridge while
+ * one is already reachable.
+ */
+export const shouldGuaranteeNitrogenPickup = (
+  input: OrbitNitrogenGuaranteeInput,
+): boolean => {
+  const values = [
+    input.fuel,
+    input.lowFuelThreshold,
+    input.playerRadius,
+    input.activityRadiusMin,
+    input.activityRadiusMax,
+    input.dangerExposureSeconds,
+    input.activeNitrogenInHookRange,
+  ];
+  if (values.some((value) => !Number.isFinite(value))) {
+    throw new Error("nitrogen guarantee inputs must be finite");
+  }
+  return (
+    input.fuel < input.lowFuelThreshold &&
+    input.playerRadius >= input.activityRadiusMin &&
+    input.playerRadius <= input.activityRadiusMax &&
+    input.dangerExposureSeconds <= 0 &&
+    input.activeNitrogenInHookRange <= 0
+  );
+};
+
+/**
+ * 1 means the target lies directly away from Earth, 0 is tangential, and
+ * negative values point back toward Earth.
+ */
+export const orbitRecoveryAnchorOutwardScore = (
+  playerPosition: Vector3,
+  anchorPosition: Vector3,
+): number => {
+  const playerLength = Math.hypot(
+    playerPosition.x,
+    playerPosition.y,
+    playerPosition.z,
+  );
+  const dx = anchorPosition.x - playerPosition.x;
+  const dy = anchorPosition.y - playerPosition.y;
+  const dz = anchorPosition.z - playerPosition.z;
+  const offsetLength = Math.hypot(dx, dy, dz);
+  if (playerLength <= 1e-9 || offsetLength <= 1e-9) return -1;
+  return (
+    (playerPosition.x * dx +
+      playerPosition.y * dy +
+      playerPosition.z * dz) /
+    (playerLength * offsetLength)
   );
 };
 

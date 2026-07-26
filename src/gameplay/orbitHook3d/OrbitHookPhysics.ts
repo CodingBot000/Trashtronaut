@@ -90,6 +90,13 @@ export interface OrbitSimulationState {
 
 export interface OrbitStepControls {
   readonly reelIn?: boolean;
+  readonly velocityOpposingAcceleration?: VelocityOpposingAcceleration;
+}
+
+export interface VelocityOpposingAcceleration {
+  readonly bodyId: string;
+  readonly accelerationMagnitude: number;
+  readonly lowSpeedCutoff?: number;
 }
 
 export interface HookForcePair {
@@ -474,6 +481,40 @@ const accelerationsFor = (
   return accelerations;
 };
 
+const applyVelocityOpposingDelta = (
+  body: OrbitBody3D,
+  acceleration: VelocityOpposingAcceleration | undefined,
+  deltaSeconds: number,
+): OrbitBody3D => {
+  if (acceleration === undefined || acceleration.bodyId !== body.id) {
+    return body;
+  }
+  const accelerationMagnitude = requireNonNegativeFinite(
+    acceleration.accelerationMagnitude,
+    "velocity-opposing accelerationMagnitude",
+  );
+  const lowSpeedCutoff = requireNonNegativeFinite(
+    acceleration.lowSpeedCutoff ?? 0,
+    "velocity-opposing lowSpeedCutoff",
+  );
+  const speed = magnitudeVector3(body.velocity);
+  if (speed <= Math.max(MIN_DISTANCE, lowSpeedCutoff)) {
+    return body;
+  }
+  const deltaSpeed = Math.min(
+    accelerationMagnitude * deltaSeconds,
+    Math.max(0, speed - lowSpeedCutoff),
+  );
+  if (deltaSpeed <= 0) return body;
+  return {
+    ...body,
+    velocity: scaleVector3(
+      body.velocity,
+      (speed - deltaSpeed) / speed,
+    ),
+  };
+};
+
 const integrateSubstep = (
   state: OrbitSimulationState,
   deltaSeconds: number,
@@ -509,17 +550,24 @@ const integrateSubstep = (
     if (acceleration === undefined) {
       throw new Error("Integrator acceleration/body count mismatch");
     }
-    const halfStepVelocity = addVector3(
-      body.velocity,
-      scaleVector3(acceleration, deltaSeconds * 0.5),
+    const gravityAndHookHalfStep: OrbitBody3D = {
+      ...body,
+      velocity: addVector3(
+        body.velocity,
+        scaleVector3(acceleration, deltaSeconds * 0.5),
+      ),
+    };
+    const halfStepBody = applyVelocityOpposingDelta(
+      gravityAndHookHalfStep,
+      controls.velocityOpposingAcceleration,
+      deltaSeconds * 0.5,
     );
     return {
-      ...body,
+      ...halfStepBody,
       position: addVector3(
-        body.position,
-        scaleVector3(halfStepVelocity, deltaSeconds),
+        halfStepBody.position,
+        scaleVector3(halfStepBody.velocity, deltaSeconds),
       ),
-      velocity: halfStepVelocity,
     };
   });
   const accelerationNext = accelerationsFor(
@@ -532,17 +580,25 @@ const integrateSubstep = (
     if (acceleration === undefined) {
       throw new Error("Integrator acceleration/body count mismatch");
     }
-    const velocity = addVector3(
-      body.velocity,
-      scaleVector3(acceleration, deltaSeconds * 0.5),
+    const gravityAndHookNext: OrbitBody3D = {
+      ...body,
+      velocity: addVector3(
+        body.velocity,
+        scaleVector3(acceleration, deltaSeconds * 0.5),
+      ),
+    };
+    const nextBody = applyVelocityOpposingDelta(
+      gravityAndHookNext,
+      controls.velocityOpposingAcceleration,
+      deltaSeconds * 0.5,
     );
-    if (!isFiniteVector3(body.position) || !isFiniteVector3(velocity)) {
+    if (
+      !isFiniteVector3(nextBody.position) ||
+      !isFiniteVector3(nextBody.velocity)
+    ) {
       throw new Error("Orbit integrator produced a non-finite state");
     }
-    return {
-      ...body,
-      velocity,
-    };
+    return nextBody;
   });
 
   return {

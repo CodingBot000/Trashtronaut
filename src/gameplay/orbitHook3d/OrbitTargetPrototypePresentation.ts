@@ -1,6 +1,7 @@
 export type OrbitTargetPrototypeKind =
   | "scrap"
   | "cargo"
+  | "nitrogen"
   | "satellite";
 
 export interface OrbitTargetPrototypePresentation {
@@ -50,6 +51,11 @@ export const ORBIT_TARGET_PROTOTYPE_PRESENTATION: Readonly<
     bodyColor: "#ff70d5",
     worldLabel: "회수 화물 · 먹이 · 자원 +2",
     tacticalOffsetInLabelHeights: Object.freeze({ x: 3.45, y: 1.75 }),
+  }),
+  nitrogen: Object.freeze({
+    bodyColor: "#63e8ff",
+    worldLabel: "폐기 N₂ 카트리지 · 먹이 · N₂ +15",
+    tacticalOffsetInLabelHeights: Object.freeze({ x: 3.45, y: 0.95 }),
   }),
   satellite: Object.freeze({
     bodyColor: "#ffb21c",

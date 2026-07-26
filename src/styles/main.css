@@ -901,6 +901,130 @@ button {
   color: #ff697d;
 }
 
+.orbit-hook-nitrogen {
+  position: absolute;
+  z-index: 7;
+  right: clamp(16px, 2.2vw, 30px);
+  bottom: clamp(18px, 2.6vw, 34px);
+  display: grid;
+  width: 188px;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid rgba(82, 234, 255, 0.34);
+  border-radius: 13px;
+  background: rgba(2, 12, 28, 0.88);
+  box-shadow: 0 12px 38px rgba(0, 0, 0, 0.32);
+  color: #c9faff;
+  font: 700 10px/1.15 "SFMono-Regular", Consolas, monospace;
+  backdrop-filter: blur(10px);
+  pointer-events: none;
+}
+
+.orbit-hook-nitrogen-readout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.orbit-hook-nitrogen-readout span {
+  color: #76efff;
+  font-size: 13px;
+  letter-spacing: 0.12em;
+}
+
+.orbit-hook-nitrogen-readout b {
+  color: #eaffff;
+  font-size: 12px;
+}
+
+.orbit-hook-nitrogen-track {
+  height: 5px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.orbit-hook-nitrogen-track > i {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #1d8fff, #76efff, #efffff);
+  box-shadow: 0 0 14px rgba(82, 234, 255, 0.68);
+  transition: width 80ms linear;
+}
+
+.orbit-hook-nitrogen small {
+  color: #86aabd;
+  font-size: 9px;
+}
+
+.orbit-hook-nitrogen-button {
+  min-height: 42px;
+  padding: 9px 10px;
+  border: 1px solid rgba(82, 234, 255, 0.46);
+  border-radius: 9px;
+  background: rgba(8, 38, 64, 0.92);
+  color: #dcfbff;
+  cursor: pointer;
+  font: 800 10px/1.1 "SFMono-Regular", Consolas, monospace;
+  letter-spacing: 0.025em;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: auto;
+}
+
+.orbit-hook-nitrogen.is-ready {
+  border-color: rgba(82, 234, 255, 0.72);
+  box-shadow:
+    0 0 0 1px rgba(82, 234, 255, 0.12),
+    0 0 24px rgba(29, 143, 255, 0.18);
+}
+
+.orbit-hook-nitrogen.is-burning {
+  border-color: #dffeff;
+  box-shadow:
+    0 0 0 1px rgba(223, 254, 255, 0.26),
+    0 0 34px rgba(82, 234, 255, 0.34);
+}
+
+.orbit-hook-nitrogen.is-burning .orbit-hook-nitrogen-button {
+  background: linear-gradient(135deg, #1d8fff, #47dbea);
+  color: #00111c;
+}
+
+.orbit-hook-nitrogen.is-low {
+  border-color: rgba(255, 193, 92, 0.82);
+}
+
+.orbit-hook-nitrogen.is-low .orbit-hook-nitrogen-readout b,
+.orbit-hook-nitrogen.is-low small {
+  color: #ffd88b;
+}
+
+.orbit-hook-nitrogen.is-empty {
+  border-color: rgba(255, 79, 99, 0.68);
+}
+
+.orbit-hook-nitrogen.is-empty .orbit-hook-nitrogen-track > i {
+  background: #ff4f63;
+  box-shadow: none;
+}
+
+.orbit-hook-nitrogen.is-blocked .orbit-hook-nitrogen-button,
+.orbit-hook-nitrogen-button:disabled {
+  border-color: rgba(135, 157, 176, 0.28);
+  background: rgba(29, 39, 51, 0.86);
+  color: #7f96a8;
+}
+
+.orbit-hook-nitrogen-button:focus-visible {
+  outline: 2px solid #dffeff;
+  outline-offset: 2px;
+}
+
 .orbit-hook-missile-alert {
   position: absolute;
   z-index: 6;
@@ -1308,6 +1432,20 @@ button {
 
   .orbit-hook-hull b {
     font-size: 11px;
+  }
+
+  .orbit-hook-nitrogen {
+    right: max(10px, env(safe-area-inset-right));
+    bottom: calc(max(92px, env(safe-area-inset-bottom) + 82px));
+    width: 148px;
+    gap: 5px;
+    padding: 8px;
+  }
+
+  .orbit-hook-nitrogen-button {
+    min-height: 64px;
+    padding: 8px;
+    font-size: 10px;
   }
 
   .orbit-hook-missile-alert {

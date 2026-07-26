@@ -47,6 +47,32 @@ export interface HookTuning {
   readonly foodTangentialCaptureRangeRange: NumericRange;
 }
 
+export interface NitrogenRecoveryTuning {
+  readonly startFuel: number;
+  readonly maxFuel: number;
+  readonly acceleration: number;
+  readonly accelerationRange: NumericRange;
+  readonly burnRatePerSecond: number;
+  readonly burnRateRange: NumericRange;
+  readonly maximumContinuousBurnSeconds: number;
+  readonly maximumContinuousBurnRange: NumericRange;
+  readonly reignitionCooldownSeconds: number;
+  readonly reignitionCooldownRange: NumericRange;
+  readonly lowSpeedCutoff: number;
+  readonly lowSpeedCutoffRange: NumericRange;
+  readonly cartridgeFuelYield: number;
+  readonly cartridgeFuelYieldRange: NumericRange;
+  readonly lowFuelThreshold: number;
+  readonly safePeriapsis: number;
+  readonly safeApoapsis: number;
+  readonly dangerGraceSeconds: number;
+  readonly earlyRunProtectionSeconds: number;
+  readonly earlyRunExposureMultiplier: number;
+  readonly activityBandRecoveryMultiplier: number;
+  readonly innerRecoveryHorizonSeconds: number;
+  readonly outerRecoveryHorizonSeconds: number;
+}
+
 export interface OrbitObjectScale {
   readonly visualDiameter: number;
   readonly visualDiameterRange: NumericRange;
@@ -108,6 +134,7 @@ export interface OrbitCameraTuning {
 export interface OrbitHook3DTuning {
   readonly orbit: OrbitReferenceTuning;
   readonly hook: HookTuning;
+  readonly nitrogenRecovery: NitrogenRecoveryTuning;
   readonly objectScales: Readonly<
     Record<OrbitObjectScaleId, OrbitObjectScale>
   >;
@@ -248,6 +275,32 @@ const HOOK: HookTuning = Object.freeze({
   foodTangentialCaptureRangeRange: createNumericRange(6, 10),
 });
 
+const NITROGEN_RECOVERY: NitrogenRecoveryTuning = Object.freeze({
+  startFuel: 100,
+  maxFuel: 100,
+  acceleration: 6,
+  accelerationRange: createNumericRange(5, 7),
+  burnRatePerSecond: 30,
+  burnRateRange: createNumericRange(25, 35),
+  maximumContinuousBurnSeconds: 2.5,
+  maximumContinuousBurnRange: createNumericRange(2, 2.8),
+  reignitionCooldownSeconds: 0.25,
+  reignitionCooldownRange: createNumericRange(0.2, 0.4),
+  lowSpeedCutoff: 2,
+  lowSpeedCutoffRange: createNumericRange(1.5, 2.5),
+  cartridgeFuelYield: 15,
+  cartridgeFuelYieldRange: createNumericRange(12, 20),
+  lowFuelThreshold: 35,
+  safePeriapsis: 118,
+  safeApoapsis: 220,
+  dangerGraceSeconds: 4.5,
+  earlyRunProtectionSeconds: 40,
+  earlyRunExposureMultiplier: 0.5,
+  activityBandRecoveryMultiplier: 2,
+  innerRecoveryHorizonSeconds: 3,
+  outerRecoveryHorizonSeconds: 8,
+});
+
 const OBJECT_SCALES: Readonly<
   Record<OrbitObjectScaleId, OrbitObjectScale>
 > = Object.freeze({
@@ -342,6 +395,7 @@ const CAMERA: OrbitCameraTuning = Object.freeze({
 export const ORBIT_HOOK_3D_TUNING: OrbitHook3DTuning = Object.freeze({
   orbit: ORBIT,
   hook: HOOK,
+  nitrogenRecovery: NITROGEN_RECOVERY,
   objectScales: OBJECT_SCALES,
   camera: CAMERA,
 });
