@@ -196,6 +196,52 @@ describe("orbit departure and recovery state", () => {
 });
 
 describe("limited nitrogen retro-burn", () => {
+  it("allows manual burn on safe, inner-risk, outer-risk, and unbound orbits", () => {
+    const cases = [
+      {
+        position: { x: 145, y: 0, z: 0 },
+        velocity: { x: 0, y: 0, z: -10.123 },
+        expectedForecast: "safe",
+      },
+      {
+        position: { x: 145, y: 0, z: 0 },
+        velocity: { x: 0, y: 0, z: -7 },
+        expectedForecast: "inner-risk",
+      },
+      {
+        position: { x: 145, y: 0, z: 0 },
+        velocity: { x: 0, y: 0, z: -11.5 },
+        expectedForecast: "outer-risk",
+      },
+      {
+        position: { x: 145, y: 0, z: 0 },
+        velocity: { x: 0, y: 0, z: -15 },
+        expectedForecast: "unbound",
+      },
+    ] as const;
+
+    for (const testCase of cases) {
+      const body: OrbitBody3D = {
+        id: "player",
+        mass: 1,
+        position: testCase.position,
+        velocity: testCase.velocity,
+      };
+      const snapshot = safetyFor(body);
+      const eligibility = evaluateNitrogenBurnAtState(
+        body.position,
+        body.velocity,
+        snapshot,
+        PHYSICS.gravityMu,
+        RECOVERY,
+      );
+
+      expect(snapshot.forecast).toBe(testCase.expectedForecast);
+      expect(eligibility.allowed).toBe(true);
+      expect(eligibility.stopReason).toBeNull();
+    }
+  });
+
   it("always accelerates opposite velocity and never falls below the low-speed cutoff", () => {
     const velocity = { x: 3, y: -4, z: 12 };
     const acceleration = nitrogenAccelerationForVelocity(

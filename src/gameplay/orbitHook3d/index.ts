@@ -57,6 +57,28 @@ export {
   type OrbitSafetySnapshot,
 } from "./OrbitNitrogenRecovery";
 export {
+  DEFAULT_DRIFT_SOFTLOCK_TUNING,
+  advanceDriftSoftlock,
+  createDriftSoftlockState,
+  driftRescuePlacement,
+  evaluateDriftReachability,
+  isDriftTargetEarthOccluded,
+  markDriftRescueActivated,
+  selectDriftRescueCandidates,
+  type AdvanceDriftSoftlockInput,
+  type AdvanceDriftSoftlockResult,
+  type DriftReachabilitySummary,
+  type DriftReachabilityTargetInput,
+  type DriftRescueAction,
+  type DriftRescueCandidate,
+  type DriftRescueStage,
+  type DriftSoftlockState,
+  type DriftSoftlockTuning,
+  type DriftTargetRole,
+  type TargetReachability,
+  type TargetReachabilityKind,
+} from "./OrbitDriftSoftlock";
+export {
   applyDurabilityDamage,
   collectOrbitBody,
   computeCollisionApproach,

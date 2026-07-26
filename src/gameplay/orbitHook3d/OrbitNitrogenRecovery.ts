@@ -86,12 +86,9 @@ export type NitrogenPhase =
 
 export type NitrogenStopReason =
   | "input-release"
-  | "safe-orbit"
   | "fuel-empty"
   | "max-burst"
-  | "ineffective"
-  | "low-speed"
-  | "inner-risk";
+  | "low-speed";
 
 export interface NitrogenState {
   readonly fuel: number;
@@ -501,22 +498,6 @@ export const evaluateNitrogenBurnAtState = (
       riskAfterProbe: snapshot.risk,
     };
   }
-  if (snapshot.forecast === "safe") {
-    return {
-      allowed: false,
-      stopReason: "safe-orbit",
-      riskBefore: snapshot.risk,
-      riskAfterProbe: snapshot.risk,
-    };
-  }
-  if (snapshot.forecast === "inner-risk") {
-    return {
-      allowed: false,
-      stopReason: "inner-risk",
-      riskBefore: snapshot.risk,
-      riskAfterProbe: snapshot.risk,
-    };
-  }
 
   const acceleration = nitrogenAccelerationForVelocity(
     velocity,
@@ -533,14 +514,9 @@ export const evaluateNitrogenBurnAtState = (
     gravityMu,
   );
   const riskAfterProbe = orbitRiskScore(candidateMetrics, tuning);
-  const preservesSafePeriapsis =
-    candidateMetrics.periapsis + RISK_EPSILON >= tuning.safePeriapsis;
-  const allowed =
-    preservesSafePeriapsis &&
-    riskAfterProbe < snapshot.risk - RISK_EPSILON;
   return {
-    allowed,
-    stopReason: allowed ? null : "ineffective",
+    allowed: true,
+    stopReason: null,
     riskBefore: snapshot.risk,
     riskAfterProbe,
   };
@@ -615,8 +591,7 @@ export const advanceNitrogenState = (
         phase: "blocked",
         continuousBurnSeconds: 0,
         cooldownRemainingSeconds: 0,
-        lastStopReason:
-          input.eligibility.stopReason ?? "ineffective",
+        lastStopReason: input.eligibility.stopReason ?? "low-speed",
       },
       appliedBurnSeconds: 0,
       started: false,

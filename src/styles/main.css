@@ -1199,6 +1199,126 @@ button {
   font-size: 11px;
 }
 
+.orbit-hook-velocity-indicator {
+  --velocity-angle: -90deg;
+  position: absolute;
+  z-index: 6;
+  display: grid;
+  width: 46px;
+  height: 46px;
+  place-items: center;
+  border: 1px solid rgba(215, 255, 79, 0.76);
+  border-radius: 14px;
+  background: rgba(5, 14, 18, 0.82);
+  box-shadow:
+    0 0 0 2px rgba(5, 14, 18, 0.7),
+    0 0 18px rgba(190, 255, 63, 0.34);
+  color: #d7ff4f;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  backdrop-filter: blur(5px);
+}
+
+.orbit-hook-velocity-indicator[hidden] {
+  display: none;
+}
+
+.orbit-hook-velocity-indicator b {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  font: 900 30px/1 sans-serif;
+  text-shadow:
+    0 2px 2px #000,
+    0 0 10px rgba(215, 255, 79, 0.86);
+  transform: rotate(var(--velocity-angle));
+  transform-origin: center;
+}
+
+.orbit-hook-velocity-indicator small {
+  position: absolute;
+  left: 50%;
+  bottom: -14px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: rgba(5, 14, 18, 0.88);
+  color: #eaff9e;
+  font: 800 8px/1 "SFMono-Regular", Consolas, monospace;
+  letter-spacing: 0.08em;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+.orbit-hook-velocity-indicator.is-depth-aligned {
+  border-style: dashed;
+}
+
+.orbit-hook-drift-indicator {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 190px;
+  padding: 7px 10px;
+  border: 1px solid rgba(93, 255, 202, 0.72);
+  border-radius: 999px;
+  background: rgba(2, 20, 27, 0.88);
+  box-shadow:
+    0 0 0 1px rgba(93, 255, 202, 0.1),
+    0 0 24px rgba(93, 255, 202, 0.2);
+  color: #8fffdc;
+  font: 800 9px/1.1 "SFMono-Regular", Consolas, monospace;
+  letter-spacing: 0.06em;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  animation: orbit-drift-signal-pulse 620ms ease-in-out infinite alternate;
+}
+
+.orbit-hook-drift-indicator[hidden] {
+  display: none;
+}
+
+.orbit-hook-drift-indicator b {
+  display: inline-grid;
+  width: 16px;
+  height: 16px;
+  place-items: center;
+  color: #dffff5;
+  font-size: 12px;
+  transform-origin: center;
+}
+
+.orbit-hook-drift-indicator span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.orbit-hook-drift-indicator.is-anchor {
+  border-color: rgba(255, 200, 87, 0.78);
+  background: rgba(31, 23, 4, 0.9);
+  box-shadow:
+    0 0 0 1px rgba(255, 200, 87, 0.12),
+    0 0 24px rgba(255, 200, 87, 0.2);
+  color: #ffdf8a;
+}
+
+.orbit-hook-drift-indicator.is-pending {
+  border-style: dashed;
+}
+
+@keyframes orbit-drift-signal-pulse {
+  from {
+    opacity: 0.74;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
 .orbit-hook-reticle {
   position: absolute;
   z-index: 4;
@@ -1463,6 +1583,22 @@ button {
 
   .orbit-hook-status {
     border-radius: 15px;
+  }
+
+  .orbit-hook-drift-indicator {
+    max-width: 154px;
+    padding: 6px 8px;
+    font-size: 8px;
+  }
+
+  .orbit-hook-velocity-indicator {
+    width: 42px;
+    height: 42px;
+    border-radius: 12px;
+  }
+
+  .orbit-hook-velocity-indicator b {
+    font-size: 27px;
   }
 
   .orbit-hook-screenshot-dialog {

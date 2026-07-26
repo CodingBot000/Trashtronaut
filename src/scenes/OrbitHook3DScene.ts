@@ -37,6 +37,7 @@ import {
 } from "../celestial/MoonSceneryOrbit";
 import {
   addVector3,
+  advanceDriftSoftlock,
   advanceDangerExposure,
   advanceNitrogenState,
   advanceOrbitMissileState,
@@ -49,17 +50,22 @@ import {
   computeOrbitTargetDimensions,
   createCircularOrbitBody,
   createDurabilityState,
+  createDriftSoftlockState,
   createOrbitPlayerFacingState,
   createOrbitMissileState,
   createOrbitHookPhysicsConfig,
+  DEFAULT_DRIFT_SOFTLOCK_TUNING,
   DEFAULT_ORBIT_MISSILE_TUNING,
   createOrbitSimulation,
   createNitrogenState,
   crossVector3,
   detectBodyContact,
   dotVector3,
+  driftRescuePlacement,
+  evaluateDriftReachability,
   evaluateNitrogenBurnAtState,
   magnitudeVector3,
+  markDriftRescueActivated,
   nitrogenDeltaVRemaining,
   normalizeVector3,
   predictTrajectory,
@@ -67,12 +73,15 @@ import {
   releaseHook,
   resolveOrbitPlayerFacingState,
   scaleVector3,
+  selectDriftRescueCandidates,
   stepOrbitSimulation,
   subtractVector3,
   type NitrogenBurnEligibility,
   type NitrogenState,
   type NitrogenStopReason,
   type DurabilityState,
+  type DriftReachabilitySummary,
+  type DriftSoftlockState,
   type HookForcePair,
   type OrbitBody3D,
   type OrbitMissileEvent,
@@ -80,6 +89,7 @@ import {
   type OrbitPlayerFacingState,
   type OrbitSafetySnapshot,
   type OrbitSimulationState,
+  type TargetReachability,
   type Vector3 as PhysicsVector3,
 } from "../gameplay/orbitHook3d";
 import {
@@ -124,6 +134,7 @@ import {
   computeOrbitSceneryWorldState,
   orbitRecoveryAnchorOutwardScore,
   ORBIT_BEHAVIOR_SPAWN_RECIPES,
+  ORBIT_DRIFT_RESCUE_RESERVE_RECIPES,
   ORBIT_SCENERY_SLOTS,
   ORBIT_SPAWN_DENSITY_BUDGET,
   orbitSceneryRebaseNeed,
@@ -223,6 +234,17 @@ const resolveInitialCameraMode = (): OrbitCameraMode => {
   return "CHASE";
 };
 
+type DriftSoftlockTestMode = "none" | "empty" | "reserve";
+
+const resolveDriftSoftlockTestMode = (): DriftSoftlockTestMode => {
+  const value = new URLSearchParams(window.location.search).get(
+    "driftTest",
+  );
+  return value === "empty" || value === "reserve"
+    ? value
+    : "none";
+};
+
 type RunPhase =
   | "ready"
   | "running"
@@ -261,6 +283,13 @@ interface TargetDefinition {
   readonly nitrogenYield: number;
   readonly respawnDelaySeconds: number;
   readonly respawnAheadRadians: number;
+  readonly reserve: boolean;
+}
+
+interface DriftPendingOffer {
+  readonly targetId: string;
+  readonly activateAtSeconds: number;
+  readonly source: "rebase" | "reserve";
 }
 
 interface ReleaseSnapshot {
@@ -382,9 +411,24 @@ const RECOVERY_ANCHOR_REBASE_COOLDOWN_SECONDS = 1.25;
 const RECOVERY_ANCHOR_MIN_OUTWARD_SCORE = 0.35;
 const RECOVERY_ANCHOR_AHEAD_RADIANS = 3 * DEGREES_TO_RADIANS;
 const NITROGEN_GUARANTEE_AHEAD_RADIANS = 8 * DEGREES_TO_RADIANS;
+const VELOCITY_INDICATOR_LOOK_AHEAD_GU = 12;
+const VELOCITY_INDICATOR_OFFSET_PX = 74;
+const DRIFT_SOFTLOCK = Object.freeze({
+  ...DEFAULT_DRIFT_SOFTLOCK_TUNING,
+  hookRange: HOOK_RANGE,
+  predictionSeconds: TUNING.orbit.predictionSeconds,
+  predictionSampleSeconds: PHYSICS.predictionSampleSeconds,
+  hookFlightMaximumSeconds: TUNING.hook.targetFlightTimeSeconds.max,
+});
 
 const TARGETS: readonly TargetDefinition[] = Object.freeze(
-  ORBIT_BEHAVIOR_SPAWN_RECIPES.map((recipe) =>
+  [
+    ...ORBIT_BEHAVIOR_SPAWN_RECIPES.map((recipe) => ({
+      ...recipe,
+      reserve: false as const,
+    })),
+    ...ORBIT_DRIFT_RESCUE_RESERVE_RECIPES,
+  ].map((recipe) =>
     Object.freeze({
       id: recipe.id,
       label: recipe.label,
@@ -405,8 +449,12 @@ const TARGETS: readonly TargetDefinition[] = Object.freeze(
       nitrogenYield: recipe.nitrogenYield,
       respawnDelaySeconds: recipe.respawnDelaySeconds,
       respawnAheadRadians: recipe.respawnAheadRadians,
+      reserve: recipe.reserve,
     }),
   ),
+);
+const INITIAL_TARGETS: readonly TargetDefinition[] = Object.freeze(
+  TARGETS.filter((definition) => !definition.reserve),
 );
 const TARGET_BY_ID: ReadonlyMap<string, TargetDefinition> = new Map(
   TARGETS.map((definition) => [definition.id, definition]),
@@ -529,6 +577,8 @@ export class OrbitHook3DScene implements SceneScreen {
   private readonly telemetryToggle: HTMLButtonElement;
   private readonly telemetryToggleLabel: HTMLElement;
   private readonly hudStatus: HTMLElement;
+  private readonly velocityIndicator: HTMLElement;
+  private readonly driftIndicator: HTMLElement;
   private readonly tensionFill: HTMLElement;
   private readonly tutorial: HTMLElement;
   private readonly reticle: HTMLElement;
@@ -550,6 +600,8 @@ export class OrbitHook3DScene implements SceneScreen {
     COLLECTION_GOALS[this.stageProfile.id];
   private readonly extractionUnlockSeconds =
     EXTRACTION_UNLOCK_SECONDS[this.stageProfile.id];
+  private readonly driftSoftlockTestMode =
+    resolveDriftSoftlockTestMode();
 
   private simulation: OrbitSimulationState;
   private phase: RunPhase = "ready";
@@ -617,11 +669,29 @@ export class OrbitHook3DScene implements SceneScreen {
   private densityAuditAccumulatorS = 0;
   private behaviorDirectorAccumulatorS: number =
     ORBIT_SPAWN_DENSITY_BUDGET.auditIntervalSeconds;
+  private driftDirectorElapsedSinceAuditS = 0;
   private lastNitrogenGuaranteeAtS = Number.NEGATIVE_INFINITY;
   private nitrogenGuaranteeCount = 0;
   private recoveryAnchorId: string | null = null;
   private lastRecoveryAnchorRebaseAtS = Number.NEGATIVE_INFINITY;
   private recoveryAnchorRebaseCount = 0;
+  private driftSoftlockState: DriftSoftlockState =
+    createDriftSoftlockState();
+  private driftReachability: DriftReachabilitySummary = {
+    targets: [],
+    reachableNow: 0,
+    approachingWithinPrediction: 0,
+    reachableFood: 0,
+    reachableAnchor: 0,
+    actionableTotal: 0,
+  };
+  private driftGuidanceTargetId: string | null = null;
+  private readonly driftPendingOffers = new Map<
+    string,
+    DriftPendingOffer
+  >();
+  private readonly driftRescueTargetIds = new Set<string>();
+  private lastDriftRescueAction: string | null = null;
   private feedbackPulseRemainingS = 0;
   private previousRadial: PhysicsVector3 = { x: 1, y: 0, z: 0 };
   private lapProgress: OrbitLapProgress = createOrbitLapProgress();
@@ -646,6 +716,8 @@ export class OrbitHook3DScene implements SceneScreen {
   private lastHudUpdateS = -1;
   private lastHudKey = "";
   private visualElapsedS = 0;
+  private velocityIndicatorAngleDegrees = -90;
+  private velocityIndicatorScreen = { x: 0, y: 0 };
   private moonSceneryState: MoonSceneryState =
     computeMoonSceneryState(0);
 
@@ -793,6 +865,10 @@ export class OrbitHook3DScene implements SceneScreen {
       const marker = this.createTargetMarker(definition);
       this.targetMarkers.set(definition.id, marker);
       glow.addExcludedMesh(marker.mesh);
+      this.setTargetActive(
+        definition.id,
+        this.bodyByIdOrNull(definition.id) !== null,
+      );
     }
     this.createSceneryVisuals();
 
@@ -1012,6 +1088,8 @@ export class OrbitHook3DScene implements SceneScreen {
     this.telemetryToggle = ui.telemetryToggle;
     this.telemetryToggleLabel = ui.telemetryToggleLabel;
     this.hudStatus = ui.status;
+    this.velocityIndicator = ui.velocityIndicator;
+    this.driftIndicator = ui.driftIndicator;
     this.tensionFill = ui.tension;
     this.tutorial = ui.tutorial;
     this.reticle = ui.reticle;
@@ -1163,9 +1241,7 @@ export class OrbitHook3DScene implements SceneScreen {
         `nitrogen-blocked:${this.nitrogenState.lastStopReason ?? "unknown"}`;
       this.services.audio.playCue("alert");
       this.services.toast(
-        this.nitrogenState.lastStopReason === "inner-risk"
-          ? "N₂는 내측 추락을 악화할 수 있습니다. 표시된 외향 앵커를 거세요."
-          : "현재는 N₂ 역분사가 궤도를 개선하지 않습니다.",
+        "현재 속도가 너무 낮아 N₂ 역분사를 사용할 수 없습니다.",
         2200,
       );
     }
@@ -1223,6 +1299,7 @@ export class OrbitHook3DScene implements SceneScreen {
       );
       if (stepS > 0) {
         this.updateTargetRespawns();
+        this.updateDriftPendingOffers();
         this.missileWarningSuppressS = Math.max(
           0,
           this.missileWarningSuppressS - stepS,
@@ -1340,6 +1417,15 @@ export class OrbitHook3DScene implements SceneScreen {
       this.moon.position,
     );
     const remainingTimeSeconds = this.remainingTimeSeconds();
+    const driftReachabilityById = new Map<
+      string,
+      TargetReachability
+    >(
+      this.driftReachability.targets.map((target) => [
+        target.targetId,
+        target,
+      ]),
+    );
     let activeBehaviorTargets = 0;
     let visibleBehaviorTargets = 0;
     let inRangeBehaviorTargets = 0;
@@ -1348,7 +1434,12 @@ export class OrbitHook3DScene implements SceneScreen {
     let nitrogenInRange = 0;
     for (const definition of TARGETS) {
       const body = this.bodyByIdOrNull(definition.id);
-      if (body === null) continue;
+      if (
+        body === null ||
+        this.driftPendingOffers.has(definition.id)
+      ) {
+        continue;
+      }
       activeBehaviorTargets += 1;
       const projection = this.projectToScreen(body.position);
       if (projection.visible && !projection.occluded) {
@@ -1578,6 +1669,25 @@ export class OrbitHook3DScene implements SceneScreen {
         position: this.vectorState(player.position),
         velocity: this.vectorState(player.velocity),
         speed: round(magnitudeVector3(player.velocity), 3),
+        velocityArrow: {
+          enabled: !this.velocityIndicator.hidden,
+          meaning:
+            "screen projection of actual XYZ velocity direction",
+          direction:
+            magnitudeVector3(player.velocity) <= 1e-9
+              ? null
+              : this.vectorState(normalizeVector3(player.velocity)),
+          screenPositionPx: {
+            x: round(this.velocityIndicatorScreen.x, 1),
+            y: round(this.velocityIndicatorScreen.y, 1),
+          },
+          screenAngleDegrees: round(
+            this.velocityIndicatorAngleDegrees,
+            1,
+          ),
+          playerOffsetPx: VELOCITY_INDICATOR_OFFSET_PX,
+          color: "#d7ff4f",
+        },
         facing: {
           mode: this.playerFacing.mode,
           targetId: this.playerFacing.targetId,
@@ -1819,6 +1929,41 @@ export class OrbitHook3DScene implements SceneScreen {
         burnRatePerSecond: NITROGEN_RECOVERY.burnRatePerSecond,
         lastEvent: this.lastNitrogenEvent,
       },
+      driftSoftlock: {
+        debugMode: this.driftSoftlockTestMode,
+        reachableNow: this.driftSoftlockState.reachableNow,
+        approachingWithin3S:
+          this.driftSoftlockState.approachingWithinPrediction,
+        reachableFood: this.driftSoftlockState.reachableFood,
+        reachableAnchor: this.driftSoftlockState.reachableAnchor,
+        strandedTimerS: round(
+          this.driftSoftlockState.strandedSeconds,
+          3,
+        ),
+        stage: this.driftSoftlockState.stage,
+        guidanceTargetId: this.driftGuidanceTargetId,
+        pendingTargetIds: [...this.driftPendingOffers.keys()],
+        rescueTargetIds: [...this.driftRescueTargetIds],
+        lastRescueAtS:
+          this.driftSoftlockState.lastRescueAtSeconds === null
+            ? null
+            : round(
+                this.driftSoftlockState.lastRescueAtSeconds,
+                3,
+              ),
+        rebaseCount: this.driftSoftlockState.rebaseCount,
+        lastAction: this.lastDriftRescueAction,
+        tuning: {
+          scanAfterS: DRIFT_SOFTLOCK.scanAfterSeconds,
+          rebaseAfterS: DRIFT_SOFTLOCK.rebaseAfterSeconds,
+          hardRescueAfterS:
+            DRIFT_SOFTLOCK.hardRescueAfterSeconds,
+          telegraphS: DRIFT_SOFTLOCK.telegraphSeconds,
+          cooldownS: DRIFT_SOFTLOCK.cooldownSeconds,
+          minimumReachable:
+            DRIFT_SOFTLOCK.minimumReachableTargets,
+        },
+      },
       scenery: {
         moon: {
           role:
@@ -1949,12 +2094,19 @@ export class OrbitHook3DScene implements SceneScreen {
       targets: TARGETS.map((definition) => {
         const body = this.bodyByIdOrNull(definition.id);
         const dimensions = targetDimensions(definition);
+        const reachability =
+          driftReachabilityById.get(definition.id) ?? null;
+        const pendingOffer =
+          this.driftPendingOffers.get(definition.id) ?? null;
         if (body === null) {
           const respawnAtS = this.targetRespawnAtS.get(definition.id);
           return {
             id: definition.id,
             label: definition.label,
             spawnSector: definition.spawnSector,
+            reserve: definition.reserve,
+            rescueOffer: false,
+            pendingOffer: null,
             interaction: definition.interaction,
             resourceYield: definition.resourceYield,
             nitrogenYield: definition.nitrogenYield,
@@ -1990,6 +2142,7 @@ export class OrbitHook3DScene implements SceneScreen {
             position: null,
             velocity: null,
             screen: null,
+            reachability,
           };
         }
         const approach = computeCollisionApproach(
@@ -2003,6 +2156,23 @@ export class OrbitHook3DScene implements SceneScreen {
           id: body.id,
           label: definition.label,
           spawnSector: definition.spawnSector,
+          reserve: definition.reserve,
+          rescueOffer:
+            this.driftRescueTargetIds.has(definition.id),
+          pendingOffer:
+            pendingOffer === null
+              ? null
+              : {
+                  source: pendingOffer.source,
+                  activatesInS: round(
+                    Math.max(
+                      0,
+                      pendingOffer.activateAtSeconds -
+                        this.simulation.elapsedSeconds,
+                    ),
+                    3,
+                  ),
+                },
           interaction: definition.interaction,
           resourceYield: definition.resourceYield,
           nitrogenYield: definition.nitrogenYield,
@@ -2024,7 +2194,7 @@ export class OrbitHook3DScene implements SceneScreen {
               this.targetMarkerDistanceBands.get(definition.id) ??
               null,
           },
-          active: true,
+          active: pendingOffer === null,
           mass: body.mass,
           massRatioToPlayer: body.mass / player.mass,
           inclination: definition.inclinationLabel,
@@ -2055,6 +2225,7 @@ export class OrbitHook3DScene implements SceneScreen {
           screen: this.projectionState(
             this.projectToScreen(body.position),
           ),
+          reachability,
         };
       }),
       aim: {
@@ -2202,19 +2373,24 @@ export class OrbitHook3DScene implements SceneScreen {
         },
         PHYSICS,
       ),
-      ...TARGETS.map((target) =>
+      ...(this.driftSoftlockTestMode === "reserve"
+        ? []
+        : INITIAL_TARGETS.map((target) =>
         createCircularOrbitBody(
           {
             id: target.id,
             mass: target.mass,
             radius: target.orbitRadius,
-            angleRadians: target.angleRadians,
+            angleRadians: this.driftSoftlockTestMode === "empty"
+              ? Math.PI +
+                INITIAL_TARGETS.indexOf(target) * 0.002
+              : target.angleRadians,
             orbitNormal: target.orbitNormal,
             radialDirection: { x: 1, y: 0, z: 0 },
           },
           PHYSICS,
         ),
-      ),
+      )),
     ];
     return createOrbitSimulation(bodies);
   }
@@ -2281,18 +2457,36 @@ export class OrbitHook3DScene implements SceneScreen {
     this.densityAuditAccumulatorS = 0;
     this.behaviorDirectorAccumulatorS =
       ORBIT_SPAWN_DENSITY_BUDGET.auditIntervalSeconds;
+    this.driftDirectorElapsedSinceAuditS = 0;
     this.lastNitrogenGuaranteeAtS = Number.NEGATIVE_INFINITY;
     this.nitrogenGuaranteeCount = 0;
     this.recoveryAnchorId = null;
     this.lastRecoveryAnchorRebaseAtS = Number.NEGATIVE_INFINITY;
     this.recoveryAnchorRebaseCount = 0;
+    this.driftSoftlockState = createDriftSoftlockState();
+    this.driftReachability = {
+      targets: [],
+      reachableNow: 0,
+      approachingWithinPrediction: 0,
+      reachableFood: 0,
+      reachableAnchor: 0,
+      actionableTotal: 0,
+    };
+    this.driftGuidanceTargetId = null;
+    this.driftPendingOffers.clear();
+    this.driftRescueTargetIds.clear();
+    this.lastDriftRescueAction = null;
+    this.driftIndicator.hidden = true;
     this.feedbackPulseRemainingS = 0;
     this.feedbackPulse.setEnabled(false);
     this.collectedCargoVisuals.forEach((cargo) =>
       cargo.setEnabled(false),
     );
     TARGETS.forEach((definition) =>
-      this.setTargetActive(definition.id, true),
+      this.setTargetActive(
+        definition.id,
+        this.bodyByIdOrNull(definition.id) !== null,
+      ),
     );
     this.previousRadial = { x: 1, y: 0, z: 0 };
     this.lapProgress = createOrbitLapProgress();
@@ -2418,25 +2612,78 @@ export class OrbitHook3DScene implements SceneScreen {
     }
   }
 
+  private updateDriftPendingOffers(): void {
+    if (this.driftPendingOffers.size === 0) return;
+    const now = this.simulation.elapsedSeconds;
+    const activated: string[] = [];
+    for (const [targetId, offer] of this.driftPendingOffers) {
+      if (now + 1e-6 < offer.activateAtSeconds) continue;
+      if (this.bodyByIdOrNull(targetId) === null) {
+        this.driftPendingOffers.delete(targetId);
+        this.driftRescueTargetIds.delete(targetId);
+        continue;
+      }
+      this.driftPendingOffers.delete(targetId);
+      this.setTargetActive(targetId, true);
+      activated.push(targetId);
+    }
+    if (activated.length === 0) return;
+
+    this.driftSoftlockState = markDriftRescueActivated(
+      this.driftSoftlockState,
+      now,
+      activated.length,
+    );
+    this.driftGuidanceTargetId =
+      activated[0] ?? this.driftGuidanceTargetId;
+    this.lastDriftRescueAction =
+      `offer-activated:${activated.join(",")}`;
+    this.lastTransition = `drift-rescue-activated:${activated.join(",")}`;
+    this.services.audio.playCue("comms");
+    this.services.toast(
+      `구조 신호 포착 · 갈고리 선택지 ${activated.length}개`,
+      1800,
+    );
+  }
+
   private updateRecoveryDirectors(deltaS: number): void {
-    this.behaviorDirectorAccumulatorS += Math.max(0, deltaS);
+    const boundedDeltaSeconds = Math.max(0, deltaS);
+    this.behaviorDirectorAccumulatorS += boundedDeltaSeconds;
+    this.driftDirectorElapsedSinceAuditS += boundedDeltaSeconds;
     if (
       this.behaviorDirectorAccumulatorS <
       ORBIT_SPAWN_DENSITY_BUDGET.auditIntervalSeconds
     ) {
       return;
     }
+    const auditDeltaSeconds =
+      this.driftDirectorElapsedSinceAuditS;
     this.behaviorDirectorAccumulatorS = 0;
-    this.updateNitrogenPickupGuarantee();
-    this.updateRecoveryAnchorDirector();
+    this.driftDirectorElapsedSinceAuditS = 0;
+    this.cleanupDriftRescueTargets();
+    this.updateDriftReachability();
+
+    const recoveryAnchorRebased =
+      this.updateRecoveryAnchorDirector();
+    const nitrogenRebased =
+      recoveryAnchorRebased
+        ? false
+        : this.updateNitrogenPickupGuarantee();
+    this.updateDriftSoftlockDirector(
+      auditDeltaSeconds,
+      recoveryAnchorRebased || nitrogenRebased,
+    );
   }
 
-  private updateNitrogenPickupGuarantee(): void {
+  private updateNitrogenPickupGuarantee(): boolean {
     const player = this.playerBody();
     const activeNitrogenBodies = TARGETS.flatMap((definition) => {
       if (definition.visualKind !== "nitrogen") return [];
       const body = this.bodyByIdOrNull(definition.id);
-      return body === null ? [] : [{ definition, body }];
+      return body === null ||
+        this.driftPendingOffers.has(definition.id)
+        ? []
+        : [{ definition, body }];
     });
     const inHookRange = activeNitrogenBodies.filter(
       ({ body }) =>
@@ -2458,7 +2705,7 @@ export class OrbitHook3DScene implements SceneScreen {
       this.simulation.elapsedSeconds - this.lastNitrogenGuaranteeAtS <
         NITROGEN_GUARANTEE_COOLDOWN_SECONDS
     ) {
-      return;
+      return false;
     }
 
     const protectedTargetIds = new Set(
@@ -2475,7 +2722,7 @@ export class OrbitHook3DScene implements SceneScreen {
         return !projection.visible || projection.occluded;
       },
     );
-    if (candidate === undefined) return;
+    if (candidate === undefined) return false;
 
     this.rebaseBehaviorTarget(
       candidate.definition,
@@ -2486,19 +2733,25 @@ export class OrbitHook3DScene implements SceneScreen {
     this.nitrogenGuaranteeCount += 1;
     this.lastTransition =
       `nitrogen-guaranteed:${candidate.definition.id}`;
+    return true;
   }
 
-  private updateRecoveryAnchorDirector(): void {
+  private updateRecoveryAnchorDirector(): boolean {
     if (this.orbitSafety.forecast !== "inner-risk") {
       this.recoveryAnchorId = null;
-      return;
+      return false;
     }
 
     const player = this.playerBody();
     const available = TARGETS.flatMap((definition) => {
       if (definition.interaction !== "anchor") return [];
       const body = this.bodyByIdOrNull(definition.id);
-      if (body === null) return [];
+      if (
+        body === null ||
+        this.driftPendingOffers.has(definition.id)
+      ) {
+        return [];
+      }
       const projection = this.projectToScreen(body.position);
       return [
         {
@@ -2534,7 +2787,7 @@ export class OrbitHook3DScene implements SceneScreen {
       )[0];
     if (existing !== undefined) {
       this.recoveryAnchorId = existing.definition.id;
-      return;
+      return false;
     }
 
     this.recoveryAnchorId = null;
@@ -2544,7 +2797,7 @@ export class OrbitHook3DScene implements SceneScreen {
         this.lastRecoveryAnchorRebaseAtS <
         RECOVERY_ANCHOR_REBASE_COOLDOWN_SECONDS
     ) {
-      return;
+      return false;
     }
     const protectedTargetIds = new Set(
       [
@@ -2564,7 +2817,7 @@ export class OrbitHook3DScene implements SceneScreen {
           left.apparentRadiusPixels - right.apparentRadiusPixels ||
           right.distance - left.distance,
       )[0];
-    if (candidate === undefined) return;
+    if (candidate === undefined) return false;
 
     this.rebaseBehaviorTarget(
       candidate.definition,
@@ -2577,6 +2830,257 @@ export class OrbitHook3DScene implements SceneScreen {
     this.recoveryAnchorRebaseCount += 1;
     this.lastTransition =
       `recovery-anchor-guided:${candidate.definition.id}`;
+    return true;
+  }
+
+  private updateDriftReachability(): void {
+    const communicatedTargetIds = new Set<string>();
+    for (const definition of TARGETS) {
+      const body = this.bodyByIdOrNull(definition.id);
+      if (
+        body === null ||
+        this.driftPendingOffers.has(definition.id)
+      ) {
+        continue;
+      }
+      const projection = this.projectToScreen(body.position);
+      if (
+        (projection.visible && !projection.occluded) ||
+        this.visibleTargetMarkerIds.has(definition.id) ||
+        this.driftGuidanceTargetId === definition.id
+      ) {
+        communicatedTargetIds.add(definition.id);
+      }
+    }
+    this.driftReachability = evaluateDriftReachability(
+      this.simulation,
+      PLAYER_ID,
+      TARGETS.map((definition) => ({
+        id: definition.id,
+        role: definition.interaction,
+        active:
+          this.bodyByIdOrNull(definition.id) !== null &&
+          !this.driftPendingOffers.has(definition.id),
+        communicated: communicatedTargetIds.has(definition.id),
+      })),
+      PHYSICS.earthRadius + 2,
+      DRIFT_SOFTLOCK,
+      PHYSICS,
+    );
+
+    if (
+      this.driftGuidanceTargetId !== null &&
+      this.bodyByIdOrNull(this.driftGuidanceTargetId) === null
+    ) {
+      this.driftGuidanceTargetId = null;
+    }
+  }
+
+  private updateDriftSoftlockDirector(
+    deltaSeconds: number,
+    higherPriorityRebase: boolean,
+  ): void {
+    const eligible =
+      !higherPriorityRebase &&
+      this.orbitSafety.actualZone === "nominal" &&
+      this.orbitSafety.forecast === "safe" &&
+      this.impactInvulnerabilityS <= 0;
+    const result = advanceDriftSoftlock(this.driftSoftlockState, {
+      deltaSeconds,
+      elapsedSeconds: this.simulation.elapsedSeconds,
+      eligible,
+      grappleActive: this.grappleState !== "idle",
+      reachability: this.driftReachability,
+      tuning: DRIFT_SOFTLOCK,
+    });
+    this.driftSoftlockState = result.state;
+
+    if (result.action === "start-scan") {
+      const candidate = this.driftReachability.targets
+        .filter(
+          (target) =>
+            target.kind !== "unreachable" &&
+            !target.actionable,
+        )
+        .sort(
+          (left, right) =>
+            Number(left.kind !== "reachable-now") -
+              Number(right.kind !== "reachable-now") ||
+            (left.predictedClosestTimeSeconds ??
+              Number.POSITIVE_INFINITY) -
+              (right.predictedClosestTimeSeconds ??
+                Number.POSITIVE_INFINITY) ||
+            left.predictedClosestDistance -
+              right.predictedClosestDistance,
+        )[0];
+      this.driftGuidanceTargetId = candidate?.targetId ?? null;
+      this.lastDriftRescueAction =
+        candidate === undefined
+          ? "scan-no-candidate"
+          : `scan-guided:${candidate.targetId}`;
+      this.lastTransition = "drift-softlock-scanning";
+      this.services.audio.playCue("comms");
+      return;
+    }
+
+    if (
+      result.action === "schedule-rebase" ||
+      result.action === "schedule-hard-rescue"
+    ) {
+      const hardFallback =
+        result.action === "schedule-hard-rescue";
+      const scheduled = this.scheduleDriftRescueOffers(hardFallback);
+      this.lastDriftRescueAction =
+        `${result.action}:${scheduled}`;
+      if (scheduled > 0) {
+        this.lastTransition =
+          `drift-rescue-scheduled:${scheduled}`;
+        this.services.audio.playCue("comms");
+      }
+    }
+  }
+
+  private scheduleDriftRescueOffers(
+    allowReserve: boolean,
+  ): number {
+    const player = this.playerBody();
+    const protectedTargetIds = new Set(
+      [
+        this.simulation.hook?.bodyBId,
+        this.pendingTargetId,
+        this.selectedTarget,
+        this.recoveryAnchorId,
+        ...this.driftPendingOffers.keys(),
+        ...this.driftRescueTargetIds,
+      ].filter((id): id is string => typeof id === "string"),
+    );
+    const candidates = TARGETS.map((definition) => {
+      const body = this.bodyByIdOrNull(definition.id);
+      const projection =
+        body === null
+          ? null
+          : this.projectToScreen(body.position);
+      return {
+        id: definition.id,
+        role: definition.interaction,
+        active: body !== null,
+        reserve: definition.reserve,
+        visible: projection?.visible ?? false,
+        occluded: projection?.occluded ?? false,
+        protected: protectedTargetIds.has(definition.id),
+        distance:
+          body === null
+            ? Number.POSITIVE_INFINITY
+            : magnitudeVector3(
+                subtractVector3(
+                  body.position,
+                  player.position,
+                ),
+              ),
+      };
+    });
+    const selected = selectDriftRescueCandidates(
+      candidates,
+      allowReserve,
+      DRIFT_SOFTLOCK.minimumReachableTargets,
+    );
+    if (selected.length === 0) return 0;
+
+    const activateAtSeconds =
+      this.simulation.elapsedSeconds +
+      DRIFT_SOFTLOCK.telegraphSeconds;
+    for (const candidate of selected) {
+      const definition = TARGET_BY_ID.get(candidate.id);
+      if (definition === undefined) continue;
+      const placement = driftRescuePlacement(
+        player,
+        definition.interaction,
+        PHYSICS,
+      );
+      const rebased: OrbitBody3D = {
+        ...placement,
+        id: definition.id,
+        mass: definition.mass,
+      };
+      const existing = this.bodyByIdOrNull(definition.id);
+      this.simulation = {
+        ...this.simulation,
+        bodies:
+          existing === null
+            ? [...this.simulation.bodies, rebased]
+            : this.simulation.bodies.map((body) =>
+                body.id === definition.id ? rebased : body,
+              ),
+      };
+      this.targetRespawnAtS.delete(definition.id);
+      this.driftPendingOffers.set(definition.id, {
+        targetId: definition.id,
+        activateAtSeconds,
+        source: definition.reserve ? "reserve" : "rebase",
+      });
+      this.driftRescueTargetIds.add(definition.id);
+      this.setTargetActive(definition.id, false);
+    }
+    this.driftGuidanceTargetId =
+      selected[0]?.id ?? this.driftGuidanceTargetId;
+    return selected.length;
+  }
+
+  private cleanupDriftRescueTargets(): void {
+    const lastRescueAt =
+      this.driftSoftlockState.lastRescueAtSeconds;
+    if (
+      lastRescueAt === null ||
+      this.simulation.elapsedSeconds - lastRescueAt <
+        DRIFT_SOFTLOCK.cooldownSeconds
+    ) {
+      return;
+    }
+    const protectedTargetIds = new Set(
+      [
+        this.simulation.hook?.bodyBId,
+        this.pendingTargetId,
+        this.selectedTarget,
+      ].filter((id): id is string => typeof id === "string"),
+    );
+    const player = this.playerBody();
+    for (const targetId of [...this.driftRescueTargetIds]) {
+      if (
+        protectedTargetIds.has(targetId) ||
+        this.driftPendingOffers.has(targetId)
+      ) {
+        continue;
+      }
+      const definition = TARGET_BY_ID.get(targetId);
+      const body = this.bodyByIdOrNull(targetId);
+      if (definition === undefined || body === null) {
+        this.driftRescueTargetIds.delete(targetId);
+        continue;
+      }
+      const projection = this.projectToScreen(body.position);
+      const distance = magnitudeVector3(
+        subtractVector3(body.position, player.position),
+      );
+      if (
+        distance <= HOOK_RANGE + 12 ||
+        (projection.visible && !projection.occluded)
+      ) {
+        continue;
+      }
+      if (definition.reserve) {
+        this.simulation = {
+          ...this.simulation,
+          bodies: this.simulation.bodies.filter(
+            (candidate) => candidate.id !== targetId,
+          ),
+        };
+        this.setTargetActive(targetId, false);
+      }
+      this.driftRescueTargetIds.delete(targetId);
+      if (this.driftGuidanceTargetId === targetId) {
+        this.driftGuidanceTargetId = null;
+      }
+    }
   }
 
   private rebaseBehaviorTarget(
@@ -2684,6 +3188,7 @@ export class OrbitHook3DScene implements SceneScreen {
 
   private resolveTargetContacts(): void {
     for (const definition of TARGETS) {
+      if (this.driftPendingOffers.has(definition.id)) continue;
       const target = this.bodyByIdOrNull(definition.id);
       if (target === null) continue;
       const player = this.playerBody();
@@ -2760,13 +3265,20 @@ export class OrbitHook3DScene implements SceneScreen {
       { velocityMode: "preserve-collector-velocity" },
     );
     const playerAfter = this.playerBody();
-    const continuedFlow =
-      this.lastFlowEventAtS !== null &&
-      now - this.lastFlowEventAtS <= FLOW_WINDOW_SECONDS;
-    this.flowMultiplier = continuedFlow
-      ? Math.min(FLOW_MAX, this.flowMultiplier + FLOW_STEP)
-      : 1;
-    this.lastFlowEventAtS = now;
+    const isDriftRescueTarget =
+      this.driftRescueTargetIds.has(definition.id);
+    if (isDriftRescueTarget) {
+      this.flowMultiplier = 1;
+      this.lastFlowEventAtS = null;
+    } else {
+      const continuedFlow =
+        this.lastFlowEventAtS !== null &&
+        now - this.lastFlowEventAtS <= FLOW_WINDOW_SECONDS;
+      this.flowMultiplier = continuedFlow
+        ? Math.min(FLOW_MAX, this.flowMultiplier + FLOW_STEP)
+        : 1;
+      this.lastFlowEventAtS = now;
+    }
     this.resources += definition.resourceYield;
     if (definition.nitrogenYield > 0) {
       this.nitrogenState = refillNitrogen(
@@ -2804,11 +3316,17 @@ export class OrbitHook3DScene implements SceneScreen {
       playerVelocityAfter: { ...playerAfter.velocity },
     };
     this.lastTransition = `absorbed:${definition.id}`;
-    this.targetRespawnAtS.set(
-      definition.id,
-      now + definition.respawnDelaySeconds,
-    );
+    if (!definition.reserve) {
+      this.targetRespawnAtS.set(
+        definition.id,
+        now + definition.respawnDelaySeconds,
+      );
+    }
     this.setTargetActive(definition.id, false);
+    this.driftRescueTargetIds.delete(definition.id);
+    if (this.driftGuidanceTargetId === definition.id) {
+      this.driftGuidanceTargetId = null;
+    }
     this.selectedTarget = null;
     this.pendingTargetId = null;
     this.collectedCargoVisuals.forEach((cargo, index) => {
@@ -3109,7 +3627,10 @@ export class OrbitHook3DScene implements SceneScreen {
     }
     const player = this.playerBody();
     const target = this.bodyByIdOrNull(selected);
-    if (target === null) {
+    if (
+      target === null ||
+      this.driftPendingOffers.has(selected)
+    ) {
       this.selectedTarget = null;
       this.lastTransition = "hook-target-inactive";
       return;
@@ -3122,6 +3643,9 @@ export class OrbitHook3DScene implements SceneScreen {
       return;
     }
     this.pendingTargetId = selected;
+    if (this.driftRescueTargetIds.has(selected)) {
+      this.lastDriftRescueAction = `target-hooked:${selected}`;
+    }
     this.grappleState = "flying";
     this.orientPlayer();
     this.updateNitrogenVisual();
@@ -3408,6 +3932,7 @@ export class OrbitHook3DScene implements SceneScreen {
     }
 
     this.orientPlayer();
+    this.updateVelocityIndicator();
     this.spinTargets(deltaS);
     this.updateSceneryVisuals(deltaS);
     this.updateMissileVisuals();
@@ -3440,6 +3965,7 @@ export class OrbitHook3DScene implements SceneScreen {
       this.updateReticleState();
     }
     this.updateTargetMarkers();
+    this.updateDriftIndicator();
     this.updateLabels();
     this.updateAimVisual();
     this.updateRopeVisual();
@@ -3476,6 +4002,85 @@ export class OrbitHook3DScene implements SceneScreen {
     const up = Vector3.Cross(forward, right).normalize();
     this.playerVisual.rotationQuaternion =
       Quaternion.FromLookDirectionLH(forward, up);
+  }
+
+  private updateVelocityIndicator(): void {
+    const player = this.playerBody();
+    const speed = magnitudeVector3(player.velocity);
+    if (speed <= 1e-9) {
+      this.velocityIndicator.hidden = true;
+      return;
+    }
+
+    const direction = normalizeVector3(player.velocity);
+    const playerProjection = this.projectToScreen(player.position);
+    const aheadProjection = this.projectToScreen(
+      addVector3(
+        player.position,
+        scaleVector3(
+          direction,
+          VELOCITY_INDICATOR_LOOK_AHEAD_GU,
+        ),
+      ),
+    );
+    if (
+      !playerProjection.visible ||
+      playerProjection.occluded ||
+      !Number.isFinite(playerProjection.x) ||
+      !Number.isFinite(playerProjection.y)
+    ) {
+      this.velocityIndicator.hidden = true;
+      return;
+    }
+
+    const deltaX = aheadProjection.x - playerProjection.x;
+    const deltaY = aheadProjection.y - playerProjection.y;
+    const projectedLength = Math.hypot(deltaX, deltaY);
+    const hasProjectedDirection =
+      Number.isFinite(projectedLength) && projectedLength >= 2;
+    const unitX = hasProjectedDirection
+      ? deltaX / projectedLength
+      : Math.cos(
+          (this.velocityIndicatorAngleDegrees * Math.PI) / 180,
+        );
+    const unitY = hasProjectedDirection
+      ? deltaY / projectedLength
+      : Math.sin(
+          (this.velocityIndicatorAngleDegrees * Math.PI) / 180,
+        );
+    if (hasProjectedDirection) {
+      this.velocityIndicatorAngleDegrees =
+        (Math.atan2(deltaY, deltaX) * 180) / Math.PI;
+    }
+
+    const rect = this.canvas.getBoundingClientRect();
+    this.velocityIndicatorScreen = {
+      x: clamp(
+        playerProjection.x +
+          unitX * VELOCITY_INDICATOR_OFFSET_PX,
+        28,
+        Math.max(28, rect.width - 28),
+      ),
+      y: clamp(
+        playerProjection.y +
+          unitY * VELOCITY_INDICATOR_OFFSET_PX,
+        34,
+        Math.max(34, rect.height - 34),
+      ),
+    };
+    this.velocityIndicator.style.left =
+      `${this.velocityIndicatorScreen.x.toFixed(1)}px`;
+    this.velocityIndicator.style.top =
+      `${this.velocityIndicatorScreen.y.toFixed(1)}px`;
+    this.velocityIndicator.style.setProperty(
+      "--velocity-angle",
+      `${this.velocityIndicatorAngleDegrees.toFixed(2)}deg`,
+    );
+    this.velocityIndicator.classList.toggle(
+      "is-depth-aligned",
+      !hasProjectedDirection,
+    );
+    this.velocityIndicator.hidden = false;
   }
 
   private updateNitrogenVisual(): void {
@@ -3733,7 +4338,7 @@ export class OrbitHook3DScene implements SceneScreen {
           body.position,
         ),
         resourceYield: definition.resourceYield,
-        active: true,
+        active: !this.driftPendingOffers.has(definition.id),
         visible: projection.visible,
         occluded: projection.occluded,
         focused: focusTargetId === definition.id,
@@ -3834,6 +4439,122 @@ export class OrbitHook3DScene implements SceneScreen {
         entry.distanceBand,
       );
     }
+  }
+
+  private updateDriftIndicator(): void {
+    const targetId = this.driftGuidanceTargetId;
+    const showScanner =
+      this.phase === "running" &&
+      this.grappleState === "idle" &&
+      (this.driftSoftlockState.stage === "scanning" ||
+        this.driftSoftlockState.stage === "rebase-pending" ||
+        (targetId !== null &&
+          this.driftRescueTargetIds.has(targetId)));
+    if (!showScanner) {
+      this.driftIndicator.hidden = true;
+      return;
+    }
+
+    const arrow =
+      this.driftIndicator.querySelector<HTMLElement>("b");
+    const copy =
+      this.driftIndicator.querySelector<HTMLElement>("span");
+    const rect = this.canvas.getBoundingClientRect();
+    if (targetId === null) {
+      this.driftIndicator.style.left = `${rect.width * 0.5}px`;
+      this.driftIndicator.style.top = "168px";
+      if (arrow) {
+        arrow.textContent = "◎";
+        arrow.style.transform = "rotate(0deg)";
+      }
+      if (copy) copy.textContent = "SCANNING · 구조 경로 탐색";
+      this.driftIndicator.hidden = false;
+      return;
+    }
+
+    const body = this.bodyByIdOrNull(targetId);
+    const definition = TARGET_BY_ID.get(targetId);
+    if (body === null || definition === undefined) {
+      this.driftIndicator.hidden = true;
+      return;
+    }
+    const projection = this.projectToScreen(body.position);
+    const centerX = rect.width * 0.5;
+    const centerY = rect.height * 0.5;
+    let directionX = projection.x - centerX;
+    let directionY = projection.y - centerY;
+    if (
+      !Number.isFinite(directionX) ||
+      !Number.isFinite(directionY) ||
+      Math.hypot(directionX, directionY) < 1
+    ) {
+      const camera = this.activeCamera();
+      const relative = toBabylon(body.position).subtract(
+        camera.position,
+      );
+      directionX = Vector3.Dot(
+        relative,
+        camera.getDirection(Vector3.Right()),
+      );
+      directionY = -Vector3.Dot(
+        relative,
+        camera.getDirection(Vector3.Up()),
+      );
+    }
+    if (Math.hypot(directionX, directionY) < 1) {
+      directionY = -1;
+    }
+
+    const marginX = 92;
+    const marginTop = 118;
+    const marginBottom = 112;
+    let indicatorX = clamp(
+      projection.x,
+      marginX,
+      Math.max(marginX, rect.width - marginX),
+    );
+    let indicatorY = clamp(
+      projection.y - 36,
+      marginTop,
+      Math.max(marginTop, rect.height - marginBottom),
+    );
+    if (!projection.visible || projection.occluded) {
+      const horizontalScale =
+        (rect.width * 0.5 - marginX) /
+        Math.max(1, Math.abs(directionX));
+      const verticalScale =
+        (rect.height * 0.5 - marginBottom) /
+        Math.max(1, Math.abs(directionY));
+      const edgeScale = Math.min(horizontalScale, verticalScale);
+      indicatorX = centerX + directionX * edgeScale;
+      indicatorY = centerY + directionY * edgeScale;
+    }
+    this.driftIndicator.style.left = `${indicatorX.toFixed(1)}px`;
+    this.driftIndicator.style.top = `${indicatorY.toFixed(1)}px`;
+    if (arrow) {
+      arrow.textContent = "▲";
+      arrow.style.transform =
+        `rotate(${(
+          Math.atan2(directionY, directionX) *
+            (180 / Math.PI) +
+          90
+        ).toFixed(1)}deg)`;
+    }
+    if (copy) {
+      copy.textContent =
+        definition.interaction === "food"
+          ? "RESCUE SIGNAL · 먹이"
+          : "RESCUE SIGNAL · 앵커";
+    }
+    this.driftIndicator.classList.toggle(
+      "is-anchor",
+      definition.interaction === "anchor",
+    );
+    this.driftIndicator.classList.toggle(
+      "is-pending",
+      this.driftPendingOffers.has(targetId),
+    );
+    this.driftIndicator.hidden = false;
   }
 
   private updateLabels(): void {
@@ -3996,7 +4717,8 @@ export class OrbitHook3DScene implements SceneScreen {
           const targetId = mesh.metadata?.hookTargetId;
           return (
             typeof targetId === "string" &&
-            this.bodyByIdOrNull(targetId) !== null
+            this.bodyByIdOrNull(targetId) !== null &&
+            !this.driftPendingOffers.has(targetId)
           );
         },
         false,
@@ -4296,7 +5018,9 @@ export class OrbitHook3DScene implements SceneScreen {
       `${this.missileState.phase}:${this.timeLimitEnabled}:${this.lastTransition}:` +
       `${this.nitrogenState.phase}:${this.nitrogenState.fuel.toFixed(1)}:` +
       `${this.orbitSafety.forecast}:${this.orbitSafety.recoveryPhase}:${this.dangerExposureS.toFixed(2)}:` +
-      `${this.recoveryAnchorId ?? "no-recovery-anchor"}`;
+      `${this.recoveryAnchorId ?? "no-recovery-anchor"}:` +
+      `${this.driftSoftlockState.stage}:${this.driftSoftlockState.strandedSeconds.toFixed(2)}:` +
+      `${this.driftGuidanceTargetId ?? "no-drift-guidance"}`;
     if (
       !force &&
       key === this.lastHudKey &&
@@ -4415,9 +5139,7 @@ export class OrbitHook3DScene implements SceneScreen {
       "aria-label",
       nitrogenEligibility.allowed
         ? `질소 역분사 가능, 연료 ${Math.round(nitrogenPercent * 100)}퍼센트`
-        : this.orbitSafety.forecast === "inner-risk"
-          ? "내측 위험에서는 질소 역분사 사용 불가, 외향 앵커 필요"
-          : `현재 질소 역분사 불필요, 연료 ${Math.round(nitrogenPercent * 100)}퍼센트`,
+        : `속도가 너무 낮아 질소 역분사 사용 불가, 연료 ${Math.round(nitrogenPercent * 100)}퍼센트`,
     );
 
     const missileThreatActive =
@@ -4476,7 +5198,7 @@ export class OrbitHook3DScene implements SceneScreen {
     if (this.nitrogenState.phase === "burning") {
       this.hudStatus.innerHTML = `
         <strong>N₂ 역분사 · 현재 속도 ${speed.toFixed(1)} GU/s · 연료 ${Math.round(nitrogenPercent * 100)}%</strong>
-        <span>현재 속도의 반대 방향으로 감속 중입니다. 안전 목표 궤도에서 자동 차단됩니다.</span>
+        <span>현재 속도의 반대 방향으로 감속 중입니다. 입력 해제·연료 소진·연속 분사 한계에서 멈춥니다.</span>
       `;
     } else if (
       this.orbitSafety.recoveryPhase === "committed" &&
@@ -4498,8 +5220,8 @@ export class OrbitHook3DScene implements SceneScreen {
         <span>${
           this.dangerState === "inner-warning"
             ? recoveryAnchorDefinition && recoveryAnchorDistance !== null
-              ? `주황 점멸 ${recoveryAnchorDefinition.label} (${recoveryAnchorDistance.toFixed(0)} GU)에 갈고리를 거세요.`
-              : "N₂ 대신 바깥 방향 회수 앵커를 찾으세요."
+              ? `N₂를 직접 쓰거나 주황 점멸 ${recoveryAnchorDefinition.label} (${recoveryAnchorDistance.toFixed(0)} GU)를 이용하세요.`
+              : "N₂를 직접 쓰거나 바깥 방향 회수 앵커를 찾으세요."
             : "SPACE 또는 오른쪽 N₂ 버튼을 눌러 현재 속도를 줄이세요."
         }</span>
       `;
@@ -4512,6 +5234,33 @@ export class OrbitHook3DScene implements SceneScreen {
       this.hudStatus.innerHTML = `
         <strong>⚠ 미사일 접근 · ${missileDistance.toFixed(1)} GU</strong>
         <span>초기 유도 0.9초가 끝나기 전에 크게 궤도를 꺾으면 회피할 수 있습니다.</span>
+      `;
+    } else if (
+      this.driftGuidanceTargetId !== null &&
+      this.driftRescueTargetIds.has(this.driftGuidanceTargetId)
+    ) {
+      const driftDefinition = TARGET_BY_ID.get(
+        this.driftGuidanceTargetId,
+      );
+      const pending = this.driftPendingOffers.get(
+        this.driftGuidanceTargetId,
+      );
+      this.hudStatus.innerHTML = pending
+        ? `
+          <strong>구조 신호 동기화 · ${Math.max(0, pending.activateAtSeconds - this.simulation.elapsedSeconds).toFixed(1)}초</strong>
+          <span>표시 방향에 먹이와 앵커 선택지를 배치하고 있습니다.</span>
+        `
+        : `
+          <strong>구조 선택지 확보 · ${driftDefinition?.interaction === "anchor" ? "황색 앵커" : "청록 먹이"}</strong>
+          <span>표시 방향으로 시야를 돌려 직접 갈고리를 거세요. 자동으로 이동하지 않습니다.</span>
+        `;
+    } else if (
+      this.driftSoftlockState.stage === "scanning" ||
+      this.driftSoftlockState.stage === "rebase-pending"
+    ) {
+      this.hudStatus.innerHTML = `
+        <strong>주변 갈고리 신호 탐색 · ${this.driftSoftlockState.strandedSeconds.toFixed(1)}초</strong>
+        <span>현재와 3초 접근 경로에 잡을 대상이 없어 구조 선택지를 찾고 있습니다.</span>
       `;
     } else if (
       this.resources >= this.collectionGoal &&
@@ -4839,6 +5588,8 @@ export class OrbitHook3DScene implements SceneScreen {
     telemetryToggle: HTMLButtonElement;
     telemetryToggleLabel: HTMLElement;
     status: HTMLElement;
+    velocityIndicator: HTMLElement;
+    driftIndicator: HTMLElement;
     tension: HTMLElement;
     tutorial: HTMLElement;
     reticle: HTMLElement;
@@ -4943,6 +5694,24 @@ export class OrbitHook3DScene implements SceneScreen {
       <div class="orbit-hook-reticle" data-reticle aria-hidden="true">
         <i></i><span>3D LOCK</span>
       </div>
+      <div
+        class="orbit-hook-velocity-indicator"
+        data-velocity-indicator
+        aria-label="실제 속도 방향"
+      >
+        <b>➤</b>
+        <small>속도</small>
+      </div>
+      <div
+        class="orbit-hook-drift-indicator"
+        data-drift-indicator
+        role="status"
+        aria-live="polite"
+        hidden
+      >
+        <b>▲</b>
+        <span>RESCUE SIGNAL</span>
+      </div>
       <section class="orbit-hook-status" data-status>
         <strong>자원 목표를 채우고 궤도에서 생존하세요</strong>
         <span>먹이는 끝까지 견인, 금지 앵커는 충돌 전에 해제합니다.</span>
@@ -5009,6 +5778,10 @@ export class OrbitHook3DScene implements SceneScreen {
     const telemetryToggleLabel =
       layer.querySelector<HTMLElement>("[data-telemetry-toggle-label]");
     const status = layer.querySelector<HTMLElement>("[data-status]");
+    const velocityIndicator =
+      layer.querySelector<HTMLElement>("[data-velocity-indicator]");
+    const driftIndicator =
+      layer.querySelector<HTMLElement>("[data-drift-indicator]");
     const tension = layer.querySelector<HTMLElement>("[data-tension]");
     const tutorial = layer.querySelector<HTMLElement>("[data-tutorial]");
     const reticle = layer.querySelector<HTMLElement>("[data-reticle]");
@@ -5057,6 +5830,8 @@ export class OrbitHook3DScene implements SceneScreen {
       !telemetryToggle ||
       !telemetryToggleLabel ||
       !status ||
+      !velocityIndicator ||
+      !driftIndicator ||
       !tension ||
       !tutorial ||
       !reticle ||
@@ -5211,6 +5986,8 @@ export class OrbitHook3DScene implements SceneScreen {
       telemetryToggle,
       telemetryToggleLabel,
       status,
+      velocityIndicator,
+      driftIndicator,
       tension,
       tutorial,
       reticle,

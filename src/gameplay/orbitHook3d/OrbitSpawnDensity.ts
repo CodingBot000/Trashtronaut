@@ -60,6 +60,11 @@ export interface OrbitBehaviorSpawnRecipe {
   readonly orbitNormal: Vector3;
 }
 
+export interface OrbitDriftRescueReserveRecipe
+  extends OrbitBehaviorSpawnRecipe {
+  readonly reserve: true;
+}
+
 export interface OrbitScenerySlot {
   readonly id: string;
   readonly slotIndex: number;
@@ -535,6 +540,65 @@ const behaviorRecipeFromBlueprint = (
 export const ORBIT_BEHAVIOR_SPAWN_RECIPES: readonly OrbitBehaviorSpawnRecipe[] =
   Object.freeze(
     BEHAVIOR_SPAWN_BLUEPRINTS.map(behaviorRecipeFromBlueprint),
+  );
+
+const DRIFT_RESCUE_RESERVE_ARCHETYPES = Object.freeze([
+  "scrap",
+  "satellite",
+  "cargo",
+  "satellite",
+  "scrap",
+  "satellite",
+  "cargo",
+  "satellite",
+] as const satisfies readonly OrbitSpawnArchetypeId[]);
+
+export const ORBIT_DRIFT_RESCUE_RESERVE_RECIPES: readonly OrbitDriftRescueReserveRecipe[] =
+  Object.freeze(
+    DRIFT_RESCUE_RESERVE_ARCHETYPES.map(
+      (archetypeId, index): OrbitDriftRescueReserveRecipe => {
+        const archetype = ORBIT_SPAWN_ARCHETYPES[archetypeId];
+        const inclinationDegrees =
+          ORBIT_SPAWN_INCLINATION_LANES[
+            index % ORBIT_SPAWN_INCLINATION_LANES.length
+          ] ?? 0;
+        return Object.freeze({
+          id: `drift-rescue-reserve-${String(index + 1).padStart(2, "0")}`,
+          slotId: `behavior-slot-${String(
+            ORBIT_SPAWN_DENSITY_BUDGET.behavior.activeCount + index + 1,
+          ).padStart(2, "0")}`,
+          archetypeId: archetype.id,
+          label:
+            archetype.interaction === "food"
+              ? `구조 신호 ${archetype.label}`
+              : "구조 신호 폐위성",
+          shortLabel:
+            archetype.interaction === "food"
+              ? `구조 ${archetype.shortLabel}`
+              : "구조 폐위성 · 앵커 · 충돌 주의",
+          interaction: archetype.interaction,
+          mass: archetype.mass,
+          resourceYield: archetype.resourceYield,
+          nitrogenYield: archetype.nitrogenYield,
+          respawnDelaySeconds: 0,
+          visualKind: archetype.visualKind,
+          scaleId: archetype.scaleId,
+          color: archetype.fallbackColor,
+          sizeClass: "small",
+          sizeMultiplier:
+            archetype.interaction === "food" ? 0.56 : 0.32,
+          sector: "hookable",
+          radius: 145,
+          aheadAngleDegrees: 0,
+          angleRadians: 0,
+          respawnAheadRadians: 0,
+          inclinationDegrees,
+          inclinationLabel: `${inclinationDegrees >= 0 ? "+" : ""}${inclinationDegrees}°`,
+          orbitNormal: orbitNormalForInclination(inclinationDegrees),
+          reserve: true,
+        });
+      },
+    ),
   );
 
 const SCENERY_RADIUS_LANES = Object.freeze([

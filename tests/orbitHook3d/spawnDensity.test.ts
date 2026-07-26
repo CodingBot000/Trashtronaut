@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_ORBIT_SCENERY_SEED,
   ORBIT_BEHAVIOR_SPAWN_RECIPES,
+  ORBIT_DRIFT_RESCUE_RESERVE_RECIPES,
   ORBIT_SCENERY_SLOTS,
   ORBIT_SPAWN_DENSITY_BUDGET,
   ORBIT_SPAWN_INCLINATION_LANES,
@@ -103,6 +104,50 @@ describe("orbit spawn-density behavior recipes", () => {
         (recipe) =>
           recipe.archetypeId === "satellite" &&
           recipe.resourceYield === 0,
+      ),
+    ).toBe(true);
+  });
+
+  it("defines eight inactive drift-rescue reserve slots with balanced roles", () => {
+    expect(ORBIT_DRIFT_RESCUE_RESERVE_RECIPES).toHaveLength(
+      ORBIT_SPAWN_DENSITY_BUDGET.behavior.reserveCount,
+    );
+    expect(
+      new Set(
+        ORBIT_DRIFT_RESCUE_RESERVE_RECIPES.map(({ id }) => id),
+      ).size,
+    ).toBe(8);
+    expect(
+      new Set(
+        ORBIT_DRIFT_RESCUE_RESERVE_RECIPES.map(
+          ({ slotId }) => slotId,
+        ),
+      ).size,
+    ).toBe(8);
+    expect(
+      ORBIT_DRIFT_RESCUE_RESERVE_RECIPES.map(({ slotId }) => slotId),
+    ).toEqual([
+      "behavior-slot-25",
+      "behavior-slot-26",
+      "behavior-slot-27",
+      "behavior-slot-28",
+      "behavior-slot-29",
+      "behavior-slot-30",
+      "behavior-slot-31",
+      "behavior-slot-32",
+    ]);
+    const roles = countBy(
+      ORBIT_DRIFT_RESCUE_RESERVE_RECIPES.map(
+        ({ interaction }) => interaction,
+      ),
+    );
+    expect(roles).toEqual({ food: 4, anchor: 4 });
+    expect(
+      ORBIT_DRIFT_RESCUE_RESERVE_RECIPES.every(
+        (recipe) =>
+          recipe.reserve &&
+          recipe.sizeClass === "small" &&
+          Object.isFrozen(recipe),
       ),
     ).toBe(true);
   });
