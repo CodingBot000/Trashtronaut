@@ -84,6 +84,13 @@ export {
   type OrbitMissileWarning,
 } from "./OrbitMissileRules";
 export {
+  createOrbitPlayerFacingState,
+  resolveOrbitPlayerFacingState,
+  type OrbitPlayerFacingMode,
+  type OrbitPlayerFacingState,
+  type OrbitPlayerFacingTarget,
+} from "./OrbitPlayerFacing";
+export {
   UNIT_X_VECTOR_3,
   UNIT_Y_VECTOR_3,
   UNIT_Z_VECTOR_3,

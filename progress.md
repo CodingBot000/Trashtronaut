@@ -591,3 +591,18 @@ Original prompt: docs/init/Orbit_Clump_MVP_Development_Plan_BabylonJS_KO.md 문�
   47개가 보였다. 상태 출력은
   `coordinateSpace: earth-centered-world`, `cameraRelative: false`이며
   콘솔 오류는 없었다.
+- 플레이어 드론의 시각 전방을 물리 속도와 분리했다. 갈고리 발사
+  프레임부터 대상 방향을 바라보고, 비행·체결 중에는 변하는 줄 방향을
+  추적하며, 해제·흡수 뒤에는 마지막 전방을 관성 자세로 유지한다.
+  카메라는 계속 실제 속도를 따라가고 기존 장력·가속·곡선 궤적 계산은
+  변경하지 않았다.
+- Babylon 비의존 `OrbitPlayerFacing` 상태와 5개 단위 테스트를 추가해
+  즉시 방향 전환, 움직이는 대상 추적, 해제 뒤 속도 방향 자동복귀 금지,
+  대상 중첩 시 유효 자세 보존을 검증했다. `render_game_to_text`에는
+  `player.facing.mode`, 대상 ID, 전방 벡터와 속도 정렬도를 추가했다.
+- 공식 게임 Playwright 클라이언트와 1280×720 위성 체결 시나리오에서
+  기체가 줄 방향을 바라본 채 플레이어가 24.8 GU/s로 곡선 가속되는
+  장면을 확인했다. 1.876초 앵커 선회 후 해제 전후 XYZ 속도는 같았고,
+  해제 뒤 `facing.mode=inertial`로 마지막 전방이 유지되었다. 신규 콘솔
+  오류는 0건이며 전체 35개 파일·184개 테스트, 타입 검사, 프로덕션
+  빌드와 `git diff --check`를 통과했다.

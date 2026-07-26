@@ -46,16 +46,19 @@ import {
   computeOrbitTargetDimensions,
   createCircularOrbitBody,
   createDurabilityState,
+  createOrbitPlayerFacingState,
   createOrbitMissileState,
   createOrbitHookPhysicsConfig,
   DEFAULT_ORBIT_MISSILE_TUNING,
   createOrbitSimulation,
   crossVector3,
   detectBodyContact,
+  dotVector3,
   magnitudeVector3,
   normalizeVector3,
   predictTrajectory,
   releaseHook,
+  resolveOrbitPlayerFacingState,
   scaleVector3,
   stepOrbitSimulation,
   subtractVector3,
@@ -64,6 +67,7 @@ import {
   type OrbitBody3D,
   type OrbitMissileEvent,
   type OrbitMissileState,
+  type OrbitPlayerFacingState,
   type OrbitSimulationState,
   type Vector3 as PhysicsVector3,
 } from "../gameplay/orbitHook3d";
@@ -538,6 +542,8 @@ export class OrbitHook3DScene implements SceneScreen {
   private screenshotMessage = "";
   private grappleState: GrappleVisualState = "idle";
   private pendingTargetId: string | null = null;
+  private playerFacing: OrbitPlayerFacingState =
+    createOrbitPlayerFacingState();
   private hookFlightElapsedS = 0;
   private hookFlightDurationS = 0;
   private hookFlightStart: PhysicsVector3 = { x: 0, y: 0, z: 0 };
@@ -635,6 +641,9 @@ export class OrbitHook3DScene implements SceneScreen {
     this.updateMoonScenery();
 
     this.simulation = this.createInitialSimulation();
+    this.playerFacing = createOrbitPlayerFacingState(
+      this.playerBody().velocity,
+    );
     this.tacticalCamera = new ArcRotateCamera(
       "orbit-hook-3d-tactical-camera",
       CAMERA_DEFAULT.alpha,
@@ -1310,6 +1319,21 @@ export class OrbitHook3DScene implements SceneScreen {
         position: this.vectorState(player.position),
         velocity: this.vectorState(player.velocity),
         speed: round(magnitudeVector3(player.velocity), 3),
+        facing: {
+          mode: this.playerFacing.mode,
+          targetId: this.playerFacing.targetId,
+          direction: this.vectorState(this.playerFacing.direction),
+          velocityAlignment:
+            magnitudeVector3(player.velocity) <= 1e-9
+              ? null
+              : round(
+                  dotVector3(
+                    this.playerFacing.direction,
+                    normalizeVector3(player.velocity),
+                  ),
+                  4,
+                ),
+        },
         radialDistance: round(magnitudeVector3(player.position), 3),
         orbitalNormal: this.vectorState(orbitalNormal),
         orbitProgress: round(
@@ -1877,6 +1901,9 @@ export class OrbitHook3DScene implements SceneScreen {
     this.clearTouchGestureState();
     this.releaseGrapple("restart");
     this.simulation = this.createInitialSimulation();
+    this.playerFacing = createOrbitPlayerFacingState(
+      this.playerBody().velocity,
+    );
     this.phase = "ready";
     this.paused = false;
     this.pointerHeld = false;
@@ -2520,6 +2547,7 @@ export class OrbitHook3DScene implements SceneScreen {
     }
     this.pendingTargetId = selected;
     this.grappleState = "flying";
+    this.orientPlayer();
     this.hookFlightElapsedS = 0;
     this.hookFlightStart = { ...player.position };
     this.hookFlightEnd = { ...target.position };
@@ -2849,7 +2877,21 @@ export class OrbitHook3DScene implements SceneScreen {
 
   private orientPlayer(): void {
     const player = this.playerBody();
-    const forward = toBabylon(player.velocity).normalize();
+    const targetId =
+      this.simulation.hook?.bodyBId ?? this.pendingTargetId;
+    const target = targetId ? this.bodyByIdOrNull(targetId) : null;
+    this.playerFacing = resolveOrbitPlayerFacingState(
+      this.playerFacing,
+      player.position,
+      target
+        ? {
+            id: target.id,
+            position: target.position,
+          }
+        : null,
+    );
+
+    const forward = toBabylon(this.playerFacing.direction);
     const outward = toBabylon(player.position).normalize();
     let right = Vector3.Cross(outward, forward);
     if (right.lengthSquared() < 1e-6) right = Vector3.Right();
