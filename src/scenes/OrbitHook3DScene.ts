@@ -1,0 +1,5444 @@
+import {
+  AbstractEngine,
+  ArcRotateCamera,
+  Camera,
+  Color3,
+  Color4,
+  DynamicTexture,
+  FreeCamera,
+  GlowLayer,
+  LinesMesh,
+  Matrix,
+  Mesh,
+  MeshBuilder,
+  Quaternion,
+  Scene,
+  StandardMaterial,
+  TransformNode,
+  Vector3,
+} from "@babylonjs/core";
+import { CreateScreenshotAsync } from "@babylonjs/core/Misc/screenshotTools.js";
+import type { SceneScreen, ScreenServices } from "../app/SceneScreen";
+import {
+  addSpaceLighting,
+  createEarth,
+  createMoon,
+  createStarfield,
+  type EarthVisual,
+} from "../celestial/CelestialEnvironment";
+import {
+  computeMoonSceneryState,
+  MOON_SCENERY_ORBIT_NORMAL,
+  MOON_SCENERY_TUNING,
+  type MoonSceneryState,
+} from "../celestial/MoonSceneryOrbit";
+import {
+  addVector3,
+  advanceOrbitMissileState,
+  applyDurabilityDamage,
+  attachHook,
+  collectOrbitBody,
+  computeHookForcePair,
+  computeCollisionApproach,
+  computeOrbitTargetDimensions,
+  createCircularOrbitBody,
+  createDurabilityState,
+  createOrbitMissileState,
+  createOrbitHookPhysicsConfig,
+  DEFAULT_ORBIT_MISSILE_TUNING,
+  createOrbitSimulation,
+  crossVector3,
+  detectBodyContact,
+  magnitudeVector3,
+  normalizeVector3,
+  predictTrajectory,
+  releaseHook,
+  scaleVector3,
+  stepOrbitSimulation,
+  subtractVector3,
+  type DurabilityState,
+  type HookForcePair,
+  type OrbitBody3D,
+  type OrbitMissileEvent,
+  type OrbitMissileState,
+  type OrbitSimulationState,
+  type Vector3 as PhysicsVector3,
+} from "../gameplay/orbitHook3d";
+import {
+  applyOrbitFreeLookDelta,
+  computeOrbitCameraFrame,
+  computeOrbitCameraPose,
+  createOrbitFreeLook,
+  resetOrbitFreeLook,
+  smoothOrbitCameraPose,
+  type OrbitCameraFrame,
+  type OrbitCameraPose,
+  type OrbitFreeLookState,
+} from "../gameplay/orbitHook3d/OrbitCameraRig";
+import {
+  applyBoundedZoomFactor,
+  pinchDistancesToZoomFactor,
+  wheelDeltaToZoomFactor,
+} from "../gameplay/orbitHook3d/OrbitCameraZoom";
+import {
+  isOrbitSessionTimeExpired,
+  orbitSessionStepSeconds,
+  remainingOrbitSessionSeconds,
+} from "../gameplay/orbitHook3d/OrbitSessionClock";
+import {
+  ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED,
+  ORBIT_TARGET_PROTOTYPE_LABEL_LAYOUT,
+  computePrototypeLabelWorldHeight,
+  prototypeLabelLineBaselines,
+  prototypePresentationFor,
+  splitPrototypeWorldLabel,
+  type OrbitTargetPrototypeKind,
+} from "../gameplay/orbitHook3d/OrbitTargetPrototypePresentation";
+import {
+  DEFAULT_ORBIT_TARGET_READABILITY_CONFIG,
+  classifyOrbitTargetDistance,
+  selectOrbitTargetIndicators,
+  selectOrbitTouchTarget,
+  type OrbitTargetDistanceBand,
+  type OrbitTargetReadabilityCandidate,
+} from "../gameplay/orbitHook3d/OrbitTargetReadability";
+import {
+  ORBIT_BEHAVIOR_SPAWN_RECIPES,
+  ORBIT_SCENERY_SLOTS,
+  ORBIT_SPAWN_DENSITY_BUDGET,
+  type OrbitBehaviorSizeClass,
+  type OrbitScenerySlot,
+  type OrbitSpawnSector,
+} from "../gameplay/orbitHook3d/OrbitSpawnDensity";
+import { calculateOrbitMetrics3D } from "../gameplay/orbitHook3d/OrbitMetrics3D";
+import {
+  ORBIT_HOOK_3D_TUNING,
+  type OrbitCameraMode,
+  type OrbitObjectScaleId,
+} from "../gameplay/orbitHook3d/OrbitHookTuning";
+import {
+  advanceOrbitLapProgress,
+  createOrbitLapProgress,
+  resolveOrbitHookStageProfile,
+  signedOrbitAngleDelta,
+  type OrbitHookStageProfile,
+  type OrbitLapProgress,
+} from "../data/orbitHookStages";
+import {
+  createScreenshotFilename,
+  dataUrlToBlob,
+  getPreferredScreenshotSaveMethod,
+  saveScreenshotBlob,
+  type ScreenshotSaveMethod,
+} from "../platform/ScreenshotSave";
+
+const PLAYER_ID = "munch-01-3d";
+const TUNING = ORBIT_HOOK_3D_TUNING;
+const HOOK_RANGE = TUNING.hook.maxRange;
+const HOOK_FLIGHT_SPEED = TUNING.hook.flightSpeed;
+const HOOK_REEL_SPEED = TUNING.hook.reelSpeed;
+const HOOK_STIFFNESS = TUNING.hook.stiffness;
+const HOOK_DAMPING = TUNING.hook.damping;
+const DISPLAY_TENSION_MAX = 36;
+const DANGER_GRACE_SECONDS = 4.5;
+const TAU = Math.PI * 2;
+const DEGREES_TO_RADIANS = Math.PI / 180;
+
+const CAMERA_DEFAULT = {
+  alpha: -1.2,
+  beta: 1.13,
+  radius: 380,
+} as const;
+const TACTICAL_ZOOM_RANGE = Object.freeze({
+  min: 285,
+  max: 680,
+});
+const PINCH_MIN_DISTANCE_PIXELS = 24;
+const PINCH_JITTER_RATIO = 0.01;
+const TOUCH_GAMEPLAY_COMMIT_DELAY_MS = 120;
+const TOUCH_CAMERA_DRAG_SLOP_PIXELS = 8;
+const TARGET_MARKER_PIXEL_DIAMETER = 28;
+const TARGET_MARKER_FOCUS_PIXEL_DIAMETER = 34;
+const TARGET_SELECTION_PIXEL_DIAMETER = 44;
+
+const CHASE_BASE_LOOK = Object.freeze({
+  baseYawRadians:
+    TUNING.camera.chase.baseYawDegrees * DEGREES_TO_RADIANS,
+  basePitchRadians:
+    TUNING.camera.chase.basePitchDegrees * DEGREES_TO_RADIANS,
+});
+const NEUTRAL_BASE_LOOK = Object.freeze({
+  baseYawRadians: 0,
+  basePitchRadians: 0,
+});
+const chaseBaseLook = (mode: OrbitCameraMode) =>
+  mode === "CHASE" ? CHASE_BASE_LOOK : NEUTRAL_BASE_LOOK;
+
+const PHYSICS = createOrbitHookPhysicsConfig({
+  earthRadius: TUNING.orbit.earthRadius,
+  orbitRadius: TUNING.orbit.referenceRadius,
+  orbitPeriodSeconds: TUNING.orbit.referencePeriodSeconds,
+  maxStepSeconds: 1 / 120,
+  predictionSeconds: TUNING.orbit.predictionSeconds,
+  predictionSampleSeconds: 0.1,
+});
+
+const resolveStageProfile = (): OrbitHookStageProfile => {
+  const requested = new URLSearchParams(window.location.search).get(
+    "profile",
+  );
+  return resolveOrbitHookStageProfile(requested);
+};
+
+const resolveInitialCameraMode = (): OrbitCameraMode => {
+  const requested = new URLSearchParams(window.location.search)
+    .get("view")
+    ?.toLowerCase();
+  if (requested === "earthside") return "EARTHSIDE";
+  if (requested === "tactical") return "TACTICAL";
+  return "CHASE";
+};
+
+type RunPhase =
+  | "ready"
+  | "running"
+  | "complete"
+  | "failed"
+  | "crashed";
+type GrappleVisualState = "idle" | "flying" | "latched";
+type TargetVisualKind = OrbitTargetPrototypeKind;
+type TargetInteraction = "food" | "anchor";
+type ZoomInputSource = "none" | "wheel" | "pinch";
+type ScreenshotUiState =
+  | "idle"
+  | "capturing"
+  | "preview"
+  | "saving"
+  | "saved"
+  | "error";
+
+interface TargetDefinition {
+  readonly id: string;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly mass: number;
+  readonly orbitRadius: number;
+  readonly angleRadians: number;
+  readonly orbitNormal: PhysicsVector3;
+  readonly color: string;
+  readonly scaleId: Exclude<OrbitObjectScaleId, "playerDrone">;
+  readonly sizeClass: OrbitBehaviorSizeClass;
+  readonly sizeMultiplier: number;
+  readonly visualKind: TargetVisualKind;
+  readonly inclinationLabel: string;
+  readonly spawnSector: OrbitSpawnSector;
+  readonly interaction: TargetInteraction;
+  readonly resourceYield: number;
+  readonly respawnDelaySeconds: number;
+  readonly respawnAheadRadians: number;
+}
+
+interface ReleaseSnapshot {
+  readonly atS: number;
+  readonly targetId: string;
+  readonly playerVelocityBefore: PhysicsVector3;
+  readonly playerVelocityAfter: PhysicsVector3;
+  readonly captureEnabled: boolean;
+  readonly relativeTangentialSpeed: number;
+  readonly captureBlend: number;
+  readonly captureForce: number;
+}
+
+interface ScreenProjection {
+  readonly x: number;
+  readonly y: number;
+  readonly depth: number;
+  readonly visible: boolean;
+  readonly occluded: boolean;
+}
+
+interface TouchPoint {
+  readonly x: number;
+  readonly y: number;
+}
+
+type TouchGestureIntent =
+  | { readonly kind: "idle" }
+  | {
+      readonly kind: "pending-grapple";
+      readonly pointerId: number;
+      readonly targetId: string;
+      readonly start: TouchPoint;
+      readonly last: TouchPoint;
+    }
+  | {
+      readonly kind: "grapple";
+      readonly pointerId: number;
+      readonly targetId: string;
+    }
+  | {
+      readonly kind: "pending-camera";
+      readonly pointerId: number;
+      readonly start: TouchPoint;
+      readonly last: TouchPoint;
+    }
+  | {
+      readonly kind: "camera";
+      readonly pointerId: number;
+      readonly last: TouchPoint;
+    }
+  | {
+      readonly kind: "pinch";
+      readonly pointerIds: readonly [number, number];
+      readonly previousDistancePixels: number;
+    }
+  | { readonly kind: "await-release" };
+
+interface TargetMarkerVisual {
+  readonly mesh: Mesh;
+  readonly material: StandardMaterial;
+}
+
+interface CollectionSnapshot {
+  readonly atS: number;
+  readonly targetId: string;
+  readonly resourceYield: number;
+  readonly playerMassBefore: number;
+  readonly playerMassAfter: number;
+  readonly playerVelocityBefore: PhysicsVector3;
+  readonly playerVelocityAfter: PhysicsVector3;
+}
+
+interface ImpactSnapshot {
+  readonly atS: number;
+  readonly source: "anchor" | "missile";
+  readonly sourceId: string;
+  readonly approachSpeed: number;
+  readonly hullAfter: number;
+}
+
+const COLLECTION_GOALS: Readonly<
+  Record<OrbitHookStageProfile["id"], number>
+> = Object.freeze({
+  short: 3,
+  medium: 8,
+  long: 20,
+});
+const PLAYER_MAX_HULL = 3;
+const CONTACT_TOLERANCE = 0.12;
+const FOOD_INTAKE_TOLERANCE = 1.25;
+const ANCHOR_REEL_COLLISION_TOLERANCE = 3;
+const IMPACT_INVULNERABILITY_SECONDS = 0.9;
+const FLOW_WINDOW_SECONDS = 4;
+const FLOW_STEP = 0.2;
+const FLOW_MAX = 2;
+const EXTRACTION_UNLOCK_SECONDS: Readonly<
+  Record<OrbitHookStageProfile["id"], number>
+> = Object.freeze({
+  short: 15,
+  medium: 45,
+  long: 180,
+});
+const MISSILE_WARNING_SUPPRESS_SECONDS = 1.5;
+const MISSILE_TRAIL_SAMPLE_COUNT = 18;
+
+const TARGETS: readonly TargetDefinition[] = Object.freeze(
+  ORBIT_BEHAVIOR_SPAWN_RECIPES.map((recipe) =>
+    Object.freeze({
+      id: recipe.id,
+      label: recipe.label,
+      shortLabel: recipe.shortLabel,
+      mass: recipe.mass,
+      orbitRadius: recipe.radius,
+      angleRadians: recipe.angleRadians,
+      orbitNormal: recipe.orbitNormal,
+      color: recipe.color,
+      scaleId: recipe.scaleId,
+      sizeClass: recipe.sizeClass,
+      sizeMultiplier: recipe.sizeMultiplier,
+      visualKind: recipe.visualKind,
+      inclinationLabel: recipe.inclinationLabel,
+      spawnSector: recipe.sector,
+      interaction: recipe.interaction,
+      resourceYield: recipe.resourceYield,
+      respawnDelaySeconds: recipe.respawnDelaySeconds,
+      respawnAheadRadians: recipe.respawnAheadRadians,
+    }),
+  ),
+);
+const TARGET_BY_ID: ReadonlyMap<string, TargetDefinition> = new Map(
+  TARGETS.map((definition) => [definition.id, definition]),
+);
+
+const TARGET_ROLE_COLORS: Readonly<Record<TargetInteraction, string>> =
+  Object.freeze({
+    food: "#55f2cf",
+    anchor: "#ffc857",
+  });
+
+const targetPrototypePresentation = (
+  definition: TargetDefinition,
+) => prototypePresentationFor(definition.visualKind);
+
+const targetBodyColor = (definition: TargetDefinition): string =>
+  ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED
+    ? targetPrototypePresentation(definition).bodyColor
+    : definition.color;
+
+const targetWorldLabel = (definition: TargetDefinition): string =>
+  ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED
+    ? targetPrototypePresentation(definition).worldLabel
+    : definition.shortLabel;
+
+const targetDimensions = (definition: TargetDefinition) =>
+  computeOrbitTargetDimensions(
+    TUNING.objectScales[definition.scaleId],
+    definition.sizeMultiplier,
+  );
+
+const color = (hex: string): Color3 => Color3.FromHexString(hex);
+const clamp = (value: number, min: number, max: number): number =>
+  Math.max(min, Math.min(max, value));
+const clamp01 = (value: number): number => clamp(value, 0, 1);
+const round = (value: number, digits = 3): number =>
+  Number(value.toFixed(digits));
+
+const toBabylon = (value: PhysicsVector3): Vector3 =>
+  new Vector3(value.x, value.y, value.z);
+
+const lerpPhysicsVector = (
+  start: PhysicsVector3,
+  end: PhysicsVector3,
+  amount: number,
+): PhysicsVector3 => ({
+  x: start.x + (end.x - start.x) * amount,
+  y: start.y + (end.y - start.y) * amount,
+  z: start.z + (end.z - start.z) * amount,
+});
+
+const orbitPoints = (
+  radius: number,
+  normalValue: PhysicsVector3,
+  segments = 160,
+): Vector3[] => {
+  const normal = toBabylon(normalValue).normalize();
+  const preferred = Vector3.Right();
+  const radial = preferred
+    .subtract(normal.scale(Vector3.Dot(preferred, normal)))
+    .normalize();
+  const tangent = Vector3.Cross(normal, radial).normalize();
+  return Array.from({ length: segments + 1 }, (_, index) => {
+    const angle = (index / segments) * TAU;
+    return radial
+      .scale(Math.cos(angle) * radius)
+      .add(tangent.scale(Math.sin(angle) * radius));
+  });
+};
+
+export class OrbitHook3DScene implements SceneScreen {
+  readonly scene: Scene;
+
+  private readonly earth: EarthVisual;
+  private readonly moon: Mesh;
+  private readonly moonSpinAxis = toBabylon(MOON_SCENERY_ORBIT_NORMAL);
+  private readonly tacticalCamera: ArcRotateCamera;
+  private readonly followCamera: FreeCamera;
+  private readonly playerVisual: TransformNode;
+  private readonly targetVisuals = new Map<string, TransformNode>();
+  private readonly targetPickVolumes = new Map<string, Mesh>();
+  private readonly targetLabels = new Map<string, Mesh>();
+  private readonly targetMarkers = new Map<string, TargetMarkerVisual>();
+  private readonly visibleTargetMarkerIds = new Set<string>();
+  private readonly targetMarkerDistanceBands = new Map<
+    string,
+    OrbitTargetDistanceBand
+  >();
+  private readonly sceneryVisuals = new Map<string, TransformNode>();
+  private readonly targetOrbitLines: LinesMesh[] = [];
+  private readonly playerOrbitLine: LinesMesh;
+  private trajectoryLine: LinesMesh;
+  private trailLine: LinesMesh;
+  private aimLine: LinesMesh;
+  private ropeTube: Mesh;
+  private readonly hookHead: Mesh;
+  private readonly selectionMarker: Mesh;
+  private readonly feedbackPulse: Mesh;
+  private readonly feedbackPulseMaterial: StandardMaterial;
+  private readonly collectedCargoVisuals: Mesh[] = [];
+  private readonly missileVisual: TransformNode;
+  private missileWarningLine: LinesMesh;
+  private readonly missileWarningMarker: Mesh;
+  private readonly missileLaunchMarker: Mesh;
+  private missileTrailLine: LinesMesh;
+  private missileTrail: Vector3[] = [];
+  private readonly missileDetonation: Mesh;
+  private readonly missileDetonationMaterial: StandardMaterial;
+  private readonly hudTelemetry: HTMLElement;
+  private readonly hudStatus: HTMLElement;
+  private readonly tensionFill: HTMLElement;
+  private readonly tutorial: HTMLElement;
+  private readonly reticle: HTMLElement;
+  private readonly modalLayer: HTMLElement;
+  private readonly modalTitle: HTMLElement;
+  private readonly modalCopy: HTMLElement;
+  private readonly modalPrimary: HTMLButtonElement;
+  private readonly screenshotButton: HTMLButtonElement;
+  private readonly timeLimitButton: HTMLButtonElement;
+  private readonly screenshotLayer: HTMLElement;
+  private readonly screenshotPreview: HTMLImageElement;
+  private readonly screenshotCopy: HTMLElement;
+  private readonly screenshotSave: HTMLButtonElement;
+  private readonly screenshotCancel: HTMLButtonElement;
+  private readonly missileAlert: HTMLElement;
+  private readonly disposers: Array<() => void> = [];
+  private readonly stageProfile = resolveStageProfile();
+  private readonly collectionGoal =
+    COLLECTION_GOALS[this.stageProfile.id];
+  private readonly extractionUnlockSeconds =
+    EXTRACTION_UNLOCK_SECONDS[this.stageProfile.id];
+
+  private simulation: OrbitSimulationState;
+  private phase: RunPhase = "ready";
+  private paused = false;
+  private timeLimitEnabled = true;
+  private pointerHeld = false;
+  private pointerInitialized = false;
+  private pointerCanvas = { x: 0, y: 0 };
+  private selectedTarget: string | null = null;
+  private cameraDragging = false;
+  private cameraPointerId: number | null = null;
+  private cameraDragLast = { x: 0, y: 0 };
+  private readonly activeTouchPointers = new Map<number, TouchPoint>();
+  private touchGesture: TouchGestureIntent = { kind: "idle" };
+  private pendingTouchGameplayTimer: number | null = null;
+  private suppressTouchUntilAllReleased = false;
+  private zoomInputSource: ZoomInputSource = "none";
+  private cameraFocus = new Vector3(PHYSICS.orbitRadius * 0.42, 0, 0);
+  private cameraMode: OrbitCameraMode = resolveInitialCameraMode();
+  private freeLook: OrbitFreeLookState = createOrbitFreeLook();
+  private cameraFrame: OrbitCameraFrame | null = null;
+  private cameraPose: OrbitCameraPose | null = null;
+  private screenshotState: ScreenshotUiState = "idle";
+  private screenshotBlob: Blob | null = null;
+  private screenshotFileName: string | null = null;
+  private screenshotPreviewUrl: string | null = null;
+  private screenshotSaveMethod: ScreenshotSaveMethod | null = null;
+  private screenshotMessage = "";
+  private grappleState: GrappleVisualState = "idle";
+  private pendingTargetId: string | null = null;
+  private hookFlightElapsedS = 0;
+  private hookFlightDurationS = 0;
+  private hookFlightStart: PhysicsVector3 = { x: 0, y: 0, z: 0 };
+  private hookFlightEnd: PhysicsVector3 = { x: 0, y: 0, z: 0 };
+  private tetherDurationS = 0;
+  private accumulatedHookImpulse = 0;
+  private currentTension = 0;
+  private lastTransition = "ready";
+  private lastRelease: ReleaseSnapshot | null = null;
+  private lastCollection: CollectionSnapshot | null = null;
+  private lastImpact: ImpactSnapshot | null = null;
+  private resources = 0;
+  private collectionCount = 0;
+  private score = 0;
+  private flowMultiplier = 1;
+  private lastFlowEventAtS: number | null = null;
+  private collectionGoalReachedAtS: number | null = null;
+  private durability: DurabilityState = createDurabilityState(
+    PLAYER_MAX_HULL,
+    { criticalThreshold: 1 },
+  );
+  private impactInvulnerabilityS = 0;
+  private missileWarningSuppressS = 0;
+  private missileState: OrbitMissileState = createOrbitMissileState();
+  private targetRespawnAtS = new Map<string, number>();
+  private targetRespawnCount = new Map<string, number>();
+  private sceneryActiveCount =
+    ORBIT_SPAWN_DENSITY_BUDGET.scenery.visible.target;
+  private densityAuditAccumulatorS =
+    Number.POSITIVE_INFINITY;
+  private feedbackPulseRemainingS = 0;
+  private previousRadial: PhysicsVector3 = { x: 1, y: 0, z: 0 };
+  private lapProgress: OrbitLapProgress = createOrbitLapProgress();
+  private dangerExposureS = 0;
+  private dangerState:
+    | "safe"
+    | "inner-warning"
+    | "outer-warning"
+    | "unbound" = "safe";
+  private trail: Vector3[] = [];
+  private trailSampleAccumulatorS = 0;
+  private trajectoryAccumulatorS = Number.POSITIVE_INFINITY;
+  private lastHudUpdateS = -1;
+  private lastHudKey = "";
+  private visualElapsedS = 0;
+  private moonSceneryState: MoonSceneryState =
+    computeMoonSceneryState(0);
+
+  private constructor(
+    engine: AbstractEngine,
+    private readonly canvas: HTMLCanvasElement,
+    private readonly services: ScreenServices,
+  ) {
+    this.scene = new Scene(engine);
+    this.scene.clearColor = new Color4(0.0015, 0.004, 0.014, 1);
+    createStarfield(
+      this.scene,
+      1500,
+      Math.max(420, services.qualityPreset.starCount),
+    );
+    addSpaceLighting(this.scene);
+
+    const glow = new GlowLayer("orbit-hook-3d-glow", this.scene, {
+      blurKernelSize: services.qualityPreset.bloomKernelSize,
+    });
+    glow.intensity = services.qualityPreset.bloomEnabled ? 0.42 : 0;
+
+    this.earth = createEarth(this.scene, {
+      radius: PHYSICS.earthRadius,
+      position: Vector3.Zero(),
+      name: "orbit-hook-3d-earth",
+      textureSize: services.qualityPreset.earthTextureSize,
+    });
+    this.earth.setSunDirection(new Vector3(0.7, 0.22, -0.68));
+    this.moon = createMoon(
+      this.scene,
+      toBabylon(this.moonSceneryState.position),
+      MOON_SCENERY_TUNING.visualRadius,
+      "orbit-hook-3d-moon",
+    );
+    this.moon.rotationQuaternion = Quaternion.Identity();
+    this.updateMoonScenery();
+
+    this.simulation = this.createInitialSimulation();
+    this.tacticalCamera = new ArcRotateCamera(
+      "orbit-hook-3d-tactical-camera",
+      CAMERA_DEFAULT.alpha,
+      CAMERA_DEFAULT.beta,
+      CAMERA_DEFAULT.radius,
+      this.cameraFocus,
+      this.scene,
+    );
+    this.tacticalCamera.fov = 0.82;
+    this.tacticalCamera.minZ = 0.5;
+    this.tacticalCamera.maxZ = 3200;
+    this.tacticalCamera.lowerBetaLimit = 0.22;
+    this.tacticalCamera.upperBetaLimit = Math.PI - 0.22;
+    this.tacticalCamera.lowerRadiusLimit = 285;
+    this.tacticalCamera.upperRadiusLimit = 680;
+    this.tacticalCamera.inertia = 0;
+    this.tacticalCamera.inputs.clear();
+    this.earth.constrainCamera(this.tacticalCamera);
+
+    const player = this.playerBody();
+    this.cameraFrame = computeOrbitCameraFrame(
+      player.position,
+      player.velocity,
+    );
+    const initialDynamicMode =
+      this.cameraMode === "TACTICAL" ? "CHASE" : this.cameraMode;
+    this.cameraPose = computeOrbitCameraPose({
+      mode: initialDynamicMode,
+      playerPosition: player.position,
+      frame: this.cameraFrame,
+      freeLook: this.freeLook,
+      ...chaseBaseLook(initialDynamicMode),
+    });
+    this.followCamera = new FreeCamera(
+      "orbit-hook-3d-follow-camera",
+      toBabylon(this.cameraPose.position),
+      this.scene,
+    );
+    this.followCamera.fov = (this.cameraPose.fovDegrees * Math.PI) / 180;
+    this.followCamera.minZ = 0.1;
+    this.followCamera.maxZ = 3200;
+    this.followCamera.upVector.copyFrom(toBabylon(this.cameraPose.up));
+    this.followCamera.setTarget(toBabylon(this.cameraPose.target));
+    this.followCamera.inputs.clear();
+    this.scene.activeCamera =
+      this.cameraMode === "TACTICAL"
+        ? this.tacticalCamera
+        : this.followCamera;
+
+    this.playerOrbitLine = MeshBuilder.CreateLines(
+      "orbit-3d-player-reference",
+      {
+        points: orbitPoints(PHYSICS.orbitRadius, { x: 0, y: 1, z: 0 }),
+      },
+      this.scene,
+    );
+    this.playerOrbitLine.color = color("#4ed7f2");
+    this.playerOrbitLine.alpha = 0.2;
+    this.playerOrbitLine.isPickable = false;
+    this.playerOrbitLine.setEnabled(this.cameraMode === "TACTICAL");
+
+    const orbitLaneLabels = new Set<string>();
+    for (const definition of TARGETS) {
+      if (orbitLaneLabels.has(definition.inclinationLabel)) continue;
+      orbitLaneLabels.add(definition.inclinationLabel);
+      const line = MeshBuilder.CreateLines(
+        `orbit-3d-target-lane-${definition.inclinationLabel}`,
+        {
+          points: orbitPoints(
+            PHYSICS.orbitRadius,
+            definition.orbitNormal,
+            144,
+          ),
+        },
+        this.scene,
+      );
+      line.color = color(targetBodyColor(definition));
+      line.alpha = 0.06;
+      line.isPickable = false;
+      line.setEnabled(this.cameraMode === "TACTICAL");
+      this.targetOrbitLines.push(line);
+    }
+
+    this.playerVisual = this.createPlayerVisual();
+    for (const definition of TARGETS) {
+      this.targetVisuals.set(
+        definition.id,
+        this.createTargetVisual(definition),
+      );
+      const marker = this.createTargetMarker(definition);
+      this.targetMarkers.set(definition.id, marker);
+      glow.addExcludedMesh(marker.mesh);
+    }
+    this.createSceneryVisuals();
+
+    const initialPosition = toBabylon(this.playerBody().position);
+    this.trail = Array.from({ length: 80 }, () => initialPosition.clone());
+    this.trailLine = MeshBuilder.CreateLines(
+      "orbit-3d-player-trail",
+      { points: this.trail, updatable: true },
+      this.scene,
+    );
+    this.trailLine.color = color("#54e4ff");
+    this.trailLine.alpha = 0.34;
+    this.trailLine.isPickable = false;
+
+    const trajectoryPoints = Array.from(
+      { length: 31 },
+      () => initialPosition.clone(),
+    );
+    this.trajectoryLine = MeshBuilder.CreateLines(
+      "orbit-3d-release-trajectory",
+      { points: trajectoryPoints, updatable: true },
+      this.scene,
+    );
+    this.trajectoryLine.color = color("#ffd166");
+    this.trajectoryLine.alpha = 0.82;
+    this.trajectoryLine.isPickable = false;
+
+    this.aimLine = MeshBuilder.CreateLines(
+      "orbit-3d-aim-line",
+      {
+        points: [initialPosition.clone(), initialPosition.clone()],
+        updatable: true,
+      },
+      this.scene,
+    );
+    this.aimLine.color = color("#6de8ff");
+    this.aimLine.alpha = 0.42;
+    this.aimLine.isPickable = false;
+    this.aimLine.setEnabled(false);
+
+    this.ropeTube = MeshBuilder.CreateTube(
+      "orbit-3d-hook-rope",
+      {
+        path: [initialPosition.clone(), initialPosition.clone()],
+        radius: 0.18,
+        tessellation: 6,
+        updatable: true,
+      },
+      this.scene,
+    );
+    this.ropeTube.material = this.createMaterial(
+      "orbit-3d-hook-rope-material",
+      "#68e6ff",
+      "#68e6ff",
+      0.92,
+    );
+    this.ropeTube.isPickable = false;
+    this.ropeTube.setEnabled(false);
+
+    this.hookHead = MeshBuilder.CreateSphere(
+      "orbit-3d-hook-head",
+      { diameter: 1.2, segments: 10 },
+      this.scene,
+    );
+    this.hookHead.material = this.createMaterial(
+      "orbit-3d-hook-head-material",
+      "#eaffff",
+      "#68e6ff",
+    );
+    this.hookHead.isPickable = false;
+    this.hookHead.setEnabled(false);
+
+    this.selectionMarker = MeshBuilder.CreateTorus(
+      "orbit-3d-selection-marker",
+      { diameter: 1, thickness: 0.08, tessellation: 36 },
+      this.scene,
+    );
+    this.selectionMarker.rotation.x = Math.PI / 2;
+    this.selectionMarker.billboardMode = Mesh.BILLBOARDMODE_ALL;
+    this.selectionMarker.material = this.createMaterial(
+      "orbit-3d-selection-material",
+      "#8af2ff",
+      "#68e6ff",
+      0.9,
+    );
+    this.selectionMarker.isPickable = false;
+    this.selectionMarker.setEnabled(false);
+
+    this.feedbackPulse = MeshBuilder.CreateSphere(
+      "orbit-3d-interaction-pulse",
+      { diameter: 8, segments: 18 },
+      this.scene,
+    );
+    this.feedbackPulseMaterial = this.createMaterial(
+      "orbit-3d-interaction-pulse-material",
+      "#5dffca",
+      "#5dffca",
+      0,
+    );
+    this.feedbackPulseMaterial.wireframe = true;
+    this.feedbackPulse.material = this.feedbackPulseMaterial;
+    this.feedbackPulse.isPickable = false;
+    this.feedbackPulse.setEnabled(false);
+
+    this.missileVisual = this.createMissileVisual();
+    this.missileVisual.setEnabled(false);
+    this.missileWarningLine = MeshBuilder.CreateLines(
+      "orbit-3d-missile-warning-line",
+      {
+        points: [initialPosition.clone(), initialPosition.clone()],
+        updatable: true,
+      },
+      this.scene,
+    );
+    this.missileWarningLine.color = color("#ff4f63");
+    this.missileWarningLine.alpha = 0.78;
+    this.missileWarningLine.isPickable = false;
+    this.missileWarningLine.setEnabled(false);
+    this.missileWarningMarker = MeshBuilder.CreateTorus(
+      "orbit-3d-missile-warning-marker",
+      { diameter: 10, thickness: 0.35, tessellation: 40 },
+      this.scene,
+    );
+    this.missileWarningMarker.billboardMode = Mesh.BILLBOARDMODE_ALL;
+    this.missileWarningMarker.material = this.createMaterial(
+      "orbit-3d-missile-warning-marker-material",
+      "#ff4f63",
+      "#ff193d",
+      0.92,
+    );
+    this.missileWarningMarker.isPickable = false;
+    this.missileWarningMarker.setEnabled(false);
+    this.missileLaunchMarker = MeshBuilder.CreateTorus(
+      "orbit-3d-missile-launch-marker",
+      { diameter: 6, thickness: 0.24, tessellation: 32 },
+      this.scene,
+    );
+    this.missileLaunchMarker.billboardMode = Mesh.BILLBOARDMODE_ALL;
+    this.missileLaunchMarker.material = this.createMaterial(
+      "orbit-3d-missile-launch-marker-material",
+      "#ffb347",
+      "#ff5a36",
+      0.88,
+    );
+    this.missileLaunchMarker.isPickable = false;
+    this.missileLaunchMarker.setEnabled(false);
+    this.missileTrail = Array.from(
+      { length: MISSILE_TRAIL_SAMPLE_COUNT },
+      () => initialPosition.clone(),
+    );
+    this.missileTrailLine = MeshBuilder.CreateLines(
+      "orbit-3d-missile-trail",
+      { points: this.missileTrail, updatable: true },
+      this.scene,
+    );
+    this.missileTrailLine.color = color("#ff8c42");
+    this.missileTrailLine.alpha = 0.82;
+    this.missileTrailLine.isPickable = false;
+    this.missileTrailLine.setEnabled(false);
+    this.missileDetonation = MeshBuilder.CreateSphere(
+      "orbit-3d-missile-detonation",
+      { diameter: 5, segments: 16 },
+      this.scene,
+    );
+    this.missileDetonationMaterial = this.createMaterial(
+      "orbit-3d-missile-detonation-material",
+      "#ff9d42",
+      "#ff243f",
+      0.84,
+    );
+    this.missileDetonationMaterial.wireframe = true;
+    this.missileDetonation.material = this.missileDetonationMaterial;
+    this.missileDetonation.isPickable = false;
+    this.missileDetonation.setEnabled(false);
+
+    const ui = this.buildUi();
+    this.hudTelemetry = ui.telemetry;
+    this.hudStatus = ui.status;
+    this.tensionFill = ui.tension;
+    this.tutorial = ui.tutorial;
+    this.reticle = ui.reticle;
+    this.modalLayer = ui.modalLayer;
+    this.modalTitle = ui.modalTitle;
+    this.modalCopy = ui.modalCopy;
+    this.modalPrimary = ui.modalPrimary;
+    this.screenshotButton = ui.screenshotButton;
+    this.timeLimitButton = ui.timeLimitButton;
+    this.screenshotLayer = ui.screenshotLayer;
+    this.screenshotPreview = ui.screenshotPreview;
+    this.screenshotCopy = ui.screenshotCopy;
+    this.screenshotSave = ui.screenshotSave;
+    this.screenshotCancel = ui.screenshotCancel;
+    this.missileAlert = ui.missileAlert;
+
+    this.syncTimeLimitButton();
+    this.bindInputs();
+    this.canvas.classList.add("is-orbit-hook");
+    this.syncVisuals(0, true);
+    this.updateHud(true);
+  }
+
+  static async create(
+    engine: AbstractEngine,
+    canvas: HTMLCanvasElement,
+    services: ScreenServices,
+  ): Promise<OrbitHook3DScene> {
+    return new OrbitHook3DScene(engine, canvas, services);
+  }
+
+  private sessionClockInput() {
+    return {
+      elapsedSeconds: this.simulation.elapsedSeconds,
+      durationSeconds: this.stageProfile.durationSeconds,
+      timeLimitEnabled: this.timeLimitEnabled,
+    };
+  }
+
+  private remainingTimeSeconds(): number | null {
+    return remainingOrbitSessionSeconds(this.sessionClockInput());
+  }
+
+  update(deltaS: number): void {
+    this.earth.update(deltaS);
+    this.visualElapsedS += deltaS;
+    this.updateMoonScenery();
+
+    if (
+      this.phase === "running" &&
+      !this.paused &&
+      this.screenshotLayer.hidden
+    ) {
+      const stepS = orbitSessionStepSeconds(
+        deltaS,
+        this.sessionClockInput(),
+      );
+      if (stepS > 0) {
+        this.updateTargetRespawns();
+        this.missileWarningSuppressS = Math.max(
+          0,
+          this.missileWarningSuppressS - stepS,
+        );
+        this.impactInvulnerabilityS = Math.max(
+          0,
+          this.impactInvulnerabilityS - stepS,
+        );
+        this.updateHookFlight(stepS);
+        const hookForces = this.hookForces();
+        if (this.grappleState === "latched" && hookForces) {
+          this.currentTension = hookForces.tension;
+          this.tetherDurationS += stepS;
+          this.accumulatedHookImpulse += hookForces.tension * stepS;
+        } else {
+          this.currentTension = 0;
+        }
+        const playerBeforeStep = this.playerBody();
+        this.simulation = stepOrbitSimulation(
+          this.simulation,
+          stepS,
+          { reelIn: this.pointerHeld && this.grappleState === "latched" },
+          PHYSICS,
+        );
+        this.updateEarthDefense(
+          stepS,
+          playerBeforeStep,
+          this.playerBody(),
+        );
+        if (
+          this.lastFlowEventAtS !== null &&
+          this.simulation.elapsedSeconds - this.lastFlowEventAtS >
+            FLOW_WINDOW_SECONDS
+        ) {
+          this.flowMultiplier = 1;
+          this.lastFlowEventAtS = null;
+        }
+        if (this.phase === "running") {
+          this.resolveTargetContacts();
+        }
+        if (this.phase === "running") {
+          this.updateOrbitProgress();
+          this.updateDangerState(stepS);
+        }
+        if (
+          this.phase === "running" &&
+          this.resources >= this.collectionGoal &&
+          this.simulation.elapsedSeconds >=
+            this.extractionUnlockSeconds
+        ) {
+          this.finishRun("complete");
+        }
+      }
+      if (
+        this.phase === "running" &&
+        isOrbitSessionTimeExpired(this.sessionClockInput())
+      ) {
+        this.finishRun(
+          this.resources >= this.collectionGoal ? "complete" : "failed",
+        );
+      }
+    }
+
+    this.updateFeedbackPulse(deltaS);
+    this.updateCamera(deltaS);
+    this.syncVisuals(deltaS);
+    this.updateHud();
+  }
+
+  renderText(): Record<string, unknown> {
+    const player = this.playerBody();
+    const hookForces = this.hookForces();
+    const grappleTargetId =
+      this.simulation.hook?.bodyBId ?? this.pendingTargetId;
+    const grappleTargetDefinition = grappleTargetId
+      ? TARGET_BY_ID.get(grappleTargetId)
+      : undefined;
+    const tetherMode =
+      grappleTargetDefinition === undefined
+        ? null
+        : grappleTargetDefinition.interaction === "food"
+          ? "capture-food"
+          : "swing-anchor";
+    const trajectory = this.releaseTrajectory();
+    const orbitMetrics = calculateOrbitMetrics3D(
+      player.position,
+      player.velocity,
+      PHYSICS.gravityMu,
+    );
+    const activeCamera = this.activeCamera();
+    const activeTarget =
+      this.cameraMode === "TACTICAL"
+        ? this.tacticalCamera.target
+        : toBabylon(this.cameraPose?.target ?? player.position);
+    const rect = this.canvas.getBoundingClientRect();
+    const ray = this.scene.createPickingRay(
+      this.pointerCanvas.x,
+      this.pointerCanvas.y,
+      Matrix.Identity(),
+      activeCamera,
+      false,
+    );
+    const effectivePhase = this.paused ? "paused" : this.phase;
+    const orbitalNormal = this.orbitalNormal(player);
+    const moonProjection = this.projectToScreen(
+      this.moonSceneryState.position,
+    );
+    const moonDistanceFromCamera = Vector3.Distance(
+      activeCamera.position,
+      this.moon.position,
+    );
+    const remainingTimeSeconds = this.remainingTimeSeconds();
+    let activeBehaviorTargets = 0;
+    let visibleBehaviorTargets = 0;
+    let inRangeBehaviorTargets = 0;
+    let foodInRange = 0;
+    let anchorsInRange = 0;
+    for (const definition of TARGETS) {
+      const body = this.bodyByIdOrNull(definition.id);
+      if (body === null) continue;
+      activeBehaviorTargets += 1;
+      const projection = this.projectToScreen(body.position);
+      if (projection.visible && !projection.occluded) {
+        visibleBehaviorTargets += 1;
+      }
+      const inRange =
+        magnitudeVector3(
+          subtractVector3(body.position, player.position),
+        ) <= HOOK_RANGE;
+      if (!inRange) continue;
+      inRangeBehaviorTargets += 1;
+      if (definition.interaction === "food") foodInRange += 1;
+      else anchorsInRange += 1;
+    }
+    const activeScenery = [...this.sceneryVisuals.values()].filter(
+      (visual) => visual.isEnabled(),
+    ).length;
+    const visibleScenery = this.visibleSceneryCount();
+    const totalVisible =
+      visibleBehaviorTargets + visibleScenery;
+    const visibleLabels = [...this.targetLabels.values()].filter(
+      (label) => label.isEnabled(),
+    ).length;
+    const visibleMarkers = this.visibleTargetMarkerIds.size;
+    const selectedBody = this.selectedTarget
+      ? this.bodyByIdOrNull(this.selectedTarget)
+      : null;
+    const selectedDistance =
+      selectedBody === null
+        ? null
+        : magnitudeVector3(
+            subtractVector3(selectedBody.position, player.position),
+          );
+    const selectedDistanceBand =
+      selectedDistance === null
+        ? null
+        : classifyOrbitTargetDistance(
+            selectedDistance,
+            HOOK_RANGE,
+            DEFAULT_ORBIT_TARGET_READABILITY_CONFIG.nearOutMargin,
+          );
+
+    return {
+      mode: "orbit-hook-3d-p1",
+      dimension: "3D",
+      phase: effectivePhase,
+      coordinateSystem:
+        "Earth-centered Babylon space: +Y north/up; initial orbit lies in XZ; every position and velocity is XYZ.",
+      timer: {
+        enabled: this.timeLimitEnabled,
+        elapsedS: round(this.simulation.elapsedSeconds, 2),
+        remainingS:
+          remainingTimeSeconds === null
+            ? null
+            : round(remainingTimeSeconds, 2),
+        durationS: this.stageProfile.durationSeconds,
+        expired: isOrbitSessionTimeExpired(this.sessionClockInput()),
+      },
+      stage: {
+        id: this.stageProfile.id,
+        displayName: this.stageProfile.displayName,
+        purpose: this.stageProfile.purpose,
+        completedLaps: this.lapProgress.completedLaps,
+        currentLapFraction: round(
+          this.lapProgress.currentLapFraction,
+          4,
+        ),
+        objective: {
+          type: "collect-and-survive",
+          resources: this.resources,
+          goal: this.collectionGoal,
+          collectionComplete: this.resources >= this.collectionGoal,
+          extractionUnlockAtS: this.extractionUnlockSeconds,
+          extractionReady:
+            this.simulation.elapsedSeconds >=
+            this.extractionUnlockSeconds,
+          complete:
+            this.resources >= this.collectionGoal &&
+            this.simulation.elapsedSeconds >=
+              this.extractionUnlockSeconds,
+        },
+      },
+      physics: {
+        integrator: "3D kick-drift-kick with 1/120s maximum substep",
+        gravityMu: round(PHYSICS.gravityMu, 6),
+        earthRadius: PHYSICS.earthRadius,
+        referenceOrbitRadius: PHYSICS.orbitRadius,
+        referenceOrbitPeriodS: PHYSICS.orbitPeriodSeconds,
+      },
+      camera: {
+        type:
+          this.cameraMode === "TACTICAL"
+            ? "perspective ArcRotate tactical overview"
+            : "perspective orbital follow camera",
+        mode: this.cameraMode,
+        alpha:
+          this.cameraMode === "TACTICAL"
+            ? round(this.tacticalCamera.alpha, 4)
+            : null,
+        beta:
+          this.cameraMode === "TACTICAL"
+            ? round(this.tacticalCamera.beta, 4)
+            : null,
+        radius:
+          this.cameraMode === "TACTICAL"
+            ? round(this.tacticalCamera.radius, 2)
+            : round(
+                Vector3.Distance(
+                  activeCamera.position,
+                  toBabylon(player.position),
+                ),
+                2,
+              ),
+        fov: round(activeCamera.fov, 3),
+        fovDegrees: round((activeCamera.fov * 180) / Math.PI, 2),
+        target: this.vectorState({
+          x: activeTarget.x,
+          y: activeTarget.y,
+          z: activeTarget.z,
+        }),
+        position: this.vectorState({
+          x: activeCamera.position.x,
+          y: activeCamera.position.y,
+          z: activeCamera.position.z,
+        }),
+        rightDragActive: this.cameraDragging,
+        returnPolicy: "manual-only: C or the HUD camera button",
+        baseLook: {
+          yawDegrees:
+            this.cameraMode === "CHASE"
+              ? TUNING.camera.chase.baseYawDegrees
+              : 0,
+          pitchDegrees:
+            this.cameraMode === "CHASE"
+              ? TUNING.camera.chase.basePitchDegrees
+              : 0,
+        },
+        freeLook: {
+          yawDegrees: round((this.freeLook.yawRadians * 180) / Math.PI, 2),
+          pitchDegrees: round(
+            (this.freeLook.pitchRadians * 180) / Math.PI,
+            2,
+          ),
+          zoomScale: round(this.freeLook.zoomScale, 3),
+        },
+        zoomLimits:
+          this.cameraMode === "TACTICAL"
+            ? TACTICAL_ZOOM_RANGE
+            : TUNING.camera.freeLook.zoomRatio,
+        zoomInputSource: this.zoomInputSource,
+        touchGesture: {
+          state: this.touchGesture.kind,
+          activeTouchCount: this.activeTouchPointers.size,
+          suppressSingleTouchUntilRelease:
+            this.suppressTouchUntilAllReleased,
+          primaryPointerId:
+            "pointerId" in this.touchGesture
+              ? this.touchGesture.pointerId
+              : null,
+          lockedTargetId:
+            "targetId" in this.touchGesture
+              ? this.touchGesture.targetId
+              : null,
+        },
+        frame: this.cameraFrame
+          ? {
+              outward: this.vectorState(this.cameraFrame.outward),
+              forward: this.vectorState(this.cameraFrame.forward),
+              right: this.vectorState(this.cameraFrame.right),
+              fallback: this.cameraFrame.fallback,
+            }
+          : null,
+        earthFullGlobeVisible: this.earthFullGlobeVisible(),
+      },
+      viewport: {
+        cssWidth: round(rect.width, 1),
+        cssHeight: round(rect.height, 1),
+        renderWidth: this.scene.getEngine().getRenderWidth(),
+        renderHeight: this.scene.getEngine().getRenderHeight(),
+      },
+      screenshot: {
+        state: this.screenshotState,
+        dialogOpen: !this.screenshotLayer.hidden,
+        fileName: this.screenshotFileName,
+        saveMethod: this.screenshotSaveMethod,
+        hasPng: this.screenshotBlob !== null,
+        message: this.screenshotMessage,
+      },
+      player: {
+        id: player.id,
+        mass: player.mass,
+        position: this.vectorState(player.position),
+        velocity: this.vectorState(player.velocity),
+        speed: round(magnitudeVector3(player.velocity), 3),
+        radialDistance: round(magnitudeVector3(player.position), 3),
+        orbitalNormal: this.vectorState(orbitalNormal),
+        orbitProgress: round(
+          this.lapProgress.furthestForwardAngleRadians / TAU,
+          3,
+        ),
+        completedLaps: this.lapProgress.completedLaps,
+        durability: this.durability,
+        impactInvulnerabilityS: round(
+          this.impactInvulnerabilityS,
+          3,
+        ),
+        screenPositionPx: this.projectionState(
+          this.projectToScreen(player.position),
+        ),
+      },
+      collection: {
+        resources: this.resources,
+        goal: this.collectionGoal,
+        absorbedCount: this.collectionCount,
+        score: this.score,
+        flowMultiplier: round(this.flowMultiplier, 1),
+        flowWindowS: FLOW_WINDOW_SECONDS,
+        goalReachedAtS:
+          this.collectionGoalReachedAtS === null
+            ? null
+            : round(this.collectionGoalReachedAtS, 3),
+        lastCollection: this.lastCollection
+          ? {
+              ...this.lastCollection,
+              playerVelocityBefore: this.vectorState(
+                this.lastCollection.playerVelocityBefore,
+              ),
+              playerVelocityAfter: this.vectorState(
+                this.lastCollection.playerVelocityAfter,
+              ),
+              speedRetentionRatio: round(
+                magnitudeVector3(
+                  this.lastCollection.playerVelocityAfter,
+                ) /
+                  Math.max(
+                    1e-9,
+                    magnitudeVector3(
+                      this.lastCollection.playerVelocityBefore,
+                    ),
+                  ),
+                6,
+              ),
+            }
+          : null,
+        lastImpact: this.lastImpact,
+      },
+      defense: {
+        phase: this.missileState.phase,
+        elapsedS: round(this.missileState.elapsedSeconds, 3),
+        nextWarningInS: round(
+          Math.max(
+            0,
+            this.missileState.nextLaunchAtSeconds -
+              DEFAULT_ORBIT_MISSILE_TUNING.warningSeconds -
+              this.missileState.elapsedSeconds,
+          ),
+          3,
+        ),
+        warning: this.missileState.warning
+          ? {
+              missileId: this.missileState.warning.missileId,
+              remainingS: round(
+                Math.max(
+                  0,
+                  this.missileState.warning.launchAtSeconds -
+                    this.missileState.elapsedSeconds,
+                ),
+                3,
+              ),
+              launchPosition: this.vectorState(
+                this.missileState.warning.launchPosition,
+              ),
+              predictedInterceptPosition: this.vectorState(
+                this.missileState.warning.predictedInterceptPosition,
+              ),
+              launchScreen: this.projectionState(
+                this.projectToScreen(
+                  this.missileState.warning.launchPosition,
+                ),
+              ),
+              interceptScreen: this.projectionState(
+                this.projectToScreen(
+                  this.missileState.warning
+                    .predictedInterceptPosition,
+                ),
+              ),
+            }
+          : null,
+        missile: this.missileState.missile
+          ? {
+              id: this.missileState.missile.id,
+              position: this.vectorState(
+                this.missileState.missile.position,
+              ),
+              velocity: this.vectorState(
+                this.missileState.missile.velocity,
+              ),
+              ageS: round(
+                this.missileState.missile.ageSeconds,
+                3,
+              ),
+              guidanceRemainingS: round(
+                Math.max(
+                  0,
+                  DEFAULT_ORBIT_MISSILE_TUNING.guidanceSeconds -
+                    this.missileState.missile.ageSeconds,
+                ),
+                3,
+              ),
+              distanceFromPlayer: round(
+                magnitudeVector3(
+                  subtractVector3(
+                    this.missileState.missile.position,
+                    player.position,
+                  ),
+                ),
+                3,
+              ),
+              screen: this.projectionState(
+                this.projectToScreen(
+                  this.missileState.missile.position,
+                ),
+              ),
+            }
+          : null,
+        detonation: this.missileState.detonation
+          ? {
+              missileId: this.missileState.detonation.missileId,
+              reason: this.missileState.detonation.reason,
+              position: this.vectorState(
+                this.missileState.detonation.position,
+              ),
+              remainingS: round(
+                this.missileState.detonation.remainingSeconds,
+                3,
+              ),
+            }
+          : null,
+        stats: this.missileState.stats,
+        lastEvent: this.missileState.lastEvent
+          ? {
+              type: this.missileState.lastEvent.type,
+              missileId: this.missileState.lastEvent.missileId,
+              atS: round(
+                this.missileState.lastEvent.atSeconds,
+                3,
+              ),
+            }
+          : null,
+        suppressNewWarnings:
+          this.dangerExposureS > 0 ||
+          this.missileWarningSuppressS > 0,
+        warningSuppressRemainingS: round(
+          this.missileWarningSuppressS,
+          3,
+        ),
+        interactive: false,
+        meshPickable: false,
+        grappleTarget: false,
+      },
+      orbit: {
+        speedRatio: round(
+          magnitudeVector3(player.velocity) /
+            TUNING.orbit.circularSpeed,
+          4,
+        ),
+        specificEnergy: round(orbitMetrics.specificEnergy, 4),
+        angularMomentum: round(orbitMetrics.angularMomentum, 4),
+        eccentricity: round(orbitMetrics.eccentricity, 5),
+        bound: orbitMetrics.bound,
+        periapsis: round(orbitMetrics.periapsis, 3),
+        apoapsis:
+          orbitMetrics.apoapsis === null
+            ? null
+            : round(orbitMetrics.apoapsis, 3),
+        dangerState: this.dangerState,
+        dangerExposureS: round(this.dangerExposureS, 3),
+        dangerGraceS: DANGER_GRACE_SECONDS,
+      },
+      scenery: {
+        moon: {
+          role:
+            "visual-only landmark; excluded from gravity, collision, picking, and grapple targets",
+          visualRadius: MOON_SCENERY_TUNING.visualRadius,
+          orbitRadius: MOON_SCENERY_TUNING.orbitRadius,
+          orbitPeriodS: MOON_SCENERY_TUNING.orbitPeriodSeconds,
+          rotationPeriodS:
+            MOON_SCENERY_TUNING.rotationPeriodSeconds,
+          inclinationDegrees: round(
+            MOON_SCENERY_TUNING.inclinationRadians /
+              DEGREES_TO_RADIANS,
+            2,
+          ),
+          orbitAngleDegrees: round(
+            this.moonSceneryState.orbitAngleRadians /
+              DEGREES_TO_RADIANS,
+            2,
+          ),
+          rotationAngleDegrees: round(
+            this.moonSceneryState.rotationAngleRadians /
+              DEGREES_TO_RADIANS,
+            2,
+          ),
+          position: this.vectorState(this.moonSceneryState.position),
+          screen: this.projectionState(moonProjection),
+          angularDiameterDegrees: round(
+            (2 *
+              Math.atan(
+                MOON_SCENERY_TUNING.visualRadius /
+                  Math.max(0.001, moonDistanceFromCamera),
+              )) /
+              DEGREES_TO_RADIANS,
+            2,
+          ),
+          interactive: false,
+          tidallyLocked:
+            MOON_SCENERY_TUNING.rotationPeriodSeconds ===
+            MOON_SCENERY_TUNING.orbitPeriodSeconds,
+          meshPickable: this.moon.isPickable,
+          physicsBody: false,
+          grappleTarget: false,
+        },
+      },
+      density: {
+        strategy:
+          "24 physical behavior targets plus a pooled, non-interactive foreground field",
+        guaranteeScope:
+          this.cameraMode === "TACTICAL"
+            ? "tactical overview intentionally hides foreground fill"
+            : "gameplay camera density director",
+        auditIntervalS:
+          ORBIT_SPAWN_DENSITY_BUDGET.auditIntervalSeconds,
+        behavior: {
+          active: activeBehaviorTargets,
+          poolCapacity:
+            ORBIT_SPAWN_DENSITY_BUDGET.behavior.poolCapacity,
+          visible: visibleBehaviorTargets,
+          visibleBudget:
+            ORBIT_SPAWN_DENSITY_BUDGET.behavior.visible,
+          inHookRange: inRangeBehaviorTargets,
+          inHookRangeBudget:
+            ORBIT_SPAWN_DENSITY_BUDGET.behavior.inHookRange,
+          foodInHookRange: foodInRange,
+          anchorsInHookRange: anchorsInRange,
+        },
+        scenery: {
+          active: activeScenery,
+          poolCapacity:
+            ORBIT_SPAWN_DENSITY_BUDGET.scenery.poolCapacity,
+          visible: visibleScenery,
+          visibleBudget:
+            ORBIT_SPAWN_DENSITY_BUDGET.scenery.visible,
+          interactive: false,
+          hasPhysics: false,
+          pickable: false,
+          hasLabels: false,
+        },
+        screen: {
+          totalVisible,
+          budget:
+            ORBIT_SPAWN_DENSITY_BUDGET.screen.totalVisible,
+          meetsMinimum:
+            this.cameraMode === "TACTICAL" ||
+            totalVisible >=
+              ORBIT_SPAWN_DENSITY_BUDGET.screen.totalVisible.min,
+          visibleLabels,
+          focusLabelMaximum: 1,
+          visibleMarkers,
+          markerMaximum:
+            ORBIT_SPAWN_DENSITY_BUDGET.screen.markerMaximum,
+        },
+      },
+      targets: TARGETS.map((definition) => {
+        const body = this.bodyByIdOrNull(definition.id);
+        const dimensions = targetDimensions(definition);
+        if (body === null) {
+          const respawnAtS = this.targetRespawnAtS.get(definition.id);
+          return {
+            id: definition.id,
+            label: definition.label,
+            spawnSector: definition.spawnSector,
+            interaction: definition.interaction,
+            resourceYield: definition.resourceYield,
+            presentation: {
+              temporaryIdentification:
+                ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED,
+              kind: definition.visualKind,
+              sizeClass: definition.sizeClass,
+              sizeMultiplier: definition.sizeMultiplier,
+              visualDiameter: dimensions.visualDiameter,
+              bodyColor: targetBodyColor(definition),
+              worldLabel: targetWorldLabel(definition),
+              labelVisible:
+                this.targetLabels.get(definition.id)?.isEnabled() ??
+                false,
+              markerVisible:
+                this.visibleTargetMarkerIds.has(definition.id),
+              markerDistanceBand:
+                this.targetMarkerDistanceBands.get(definition.id) ??
+                null,
+            },
+            active: false,
+            respawnInS:
+              respawnAtS === undefined
+                ? null
+                : round(
+                    Math.max(
+                      0,
+                      respawnAtS - this.simulation.elapsedSeconds,
+                    ),
+                    2,
+                  ),
+            position: null,
+            velocity: null,
+            screen: null,
+          };
+        }
+        const approach = computeCollisionApproach(
+          player,
+          TUNING.objectScales.playerDrone.collisionRadius,
+          body,
+          dimensions.collisionRadius,
+          CONTACT_TOLERANCE,
+        );
+        return {
+          id: body.id,
+          label: definition.label,
+          spawnSector: definition.spawnSector,
+          interaction: definition.interaction,
+          resourceYield: definition.resourceYield,
+          presentation: {
+            temporaryIdentification:
+              ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED,
+            kind: definition.visualKind,
+            sizeClass: definition.sizeClass,
+            sizeMultiplier: definition.sizeMultiplier,
+            visualDiameter: dimensions.visualDiameter,
+            bodyColor: targetBodyColor(definition),
+            worldLabel: targetWorldLabel(definition),
+            labelVisible:
+              this.targetLabels.get(definition.id)?.isEnabled() ??
+              false,
+            markerVisible:
+              this.visibleTargetMarkerIds.has(definition.id),
+            markerDistanceBand:
+              this.targetMarkerDistanceBands.get(definition.id) ??
+              null,
+          },
+          active: true,
+          mass: body.mass,
+          massRatioToPlayer: body.mass / player.mass,
+          inclination: definition.inclinationLabel,
+          referenceOrbitRadius: definition.orbitRadius,
+          position: this.vectorState(body.position),
+          velocity: this.vectorState(body.velocity),
+          distanceFromPlayer: round(
+            magnitudeVector3(
+              subtractVector3(body.position, player.position),
+            ),
+            3,
+          ),
+          inHookRange:
+            magnitudeVector3(
+              subtractVector3(body.position, player.position),
+            ) <= HOOK_RANGE,
+          visualDiameter: dimensions.visualDiameter,
+          collisionRadius: dimensions.collisionRadius,
+          pickRadius: dimensions.pickRadius,
+          collision: {
+            surfaceGap: round(approach.surfaceGap, 3),
+            approachSpeed: round(approach.approachSpeed, 3),
+            etaS:
+              approach.timeToContactSeconds === null
+                ? null
+                : round(approach.timeToContactSeconds, 3),
+          },
+          screen: this.projectionState(
+            this.projectToScreen(body.position),
+          ),
+        };
+      }),
+      aim: {
+        method:
+          "desktop exact Babylon pick then projected 48 CSS px fallback; touch projected-first",
+        pointerCanvasPx: {
+          x: round(this.pointerCanvas.x, 1),
+          y: round(this.pointerCanvas.y, 1),
+        },
+        rayOrigin: this.vectorState({
+          x: ray.origin.x,
+          y: ray.origin.y,
+          z: ray.origin.z,
+        }),
+        rayDirection: this.vectorState({
+          x: ray.direction.x,
+          y: ray.direction.y,
+          z: ray.direction.z,
+        }),
+        pickedTargetId: this.selectedTarget,
+        focusTargetId: this.focusTargetId(),
+        distanceBand: selectedDistanceBand,
+        actionable: selectedDistanceBand === "in-range",
+      },
+      grapple: {
+        state: this.grappleState,
+        held: this.pointerHeld,
+        targetId: grappleTargetId,
+        tetherMode,
+        distance: hookForces ? round(hookForces.distance, 3) : null,
+        restLength: this.simulation.hook
+          ? round(this.simulation.hook.length, 3)
+          : null,
+        tension: round(this.currentTension, 3),
+        tensionRatio: round(
+          clamp01(this.currentTension / DISPLAY_TENSION_MAX),
+          3,
+        ),
+        relativeTangentialSpeed: hookForces
+          ? round(hookForces.tangentialSpeed, 3)
+          : null,
+        captureEnabled:
+          this.simulation.hook?.tangentialCapture !== undefined,
+        captureBlend: hookForces
+          ? round(hookForces.captureBlend, 3)
+          : null,
+        captureForce: hookForces
+          ? round(hookForces.captureForceMagnitude, 3)
+          : null,
+        tetherDurationS: round(this.tetherDurationS, 3),
+        accumulatedImpulseOnPlayer: round(
+          this.accumulatedHookImpulse,
+          3,
+        ),
+        lastTransition: this.lastTransition,
+        lastRelease: this.lastRelease
+          ? {
+              atS: round(this.lastRelease.atS, 3),
+              targetId: this.lastRelease.targetId,
+              playerVelocityBefore: this.vectorState(
+                this.lastRelease.playerVelocityBefore,
+              ),
+              playerVelocityAfter: this.vectorState(
+                this.lastRelease.playerVelocityAfter,
+              ),
+              captureEnabled: this.lastRelease.captureEnabled,
+              relativeTangentialSpeed: round(
+                this.lastRelease.relativeTangentialSpeed,
+                3,
+              ),
+              captureBlend: round(
+                this.lastRelease.captureBlend,
+                3,
+              ),
+              captureForce: round(
+                this.lastRelease.captureForce,
+                3,
+              ),
+            }
+          : null,
+      },
+      trajectory: {
+        horizonS: PHYSICS.predictionSeconds,
+        assumes: "immediate hook release; 3D central gravity only",
+        samples: trajectory
+          .filter((_, index) => index % 5 === 0)
+          .map((sample) => ({
+            timeS: round(sample.timeSeconds, 1),
+            position: this.vectorState(sample.position),
+          })),
+      },
+      visual: {
+        earthTexture: {
+          format: "KTX2 ETC1S",
+          ...this.earth.textureState,
+        },
+        perspective: true,
+        inclinedOrbitPlanes: this.targetOrbitLines.length,
+        referenceOrbitVisible: this.playerOrbitLine.isEnabled(),
+        releaseTrajectoryVisible: this.trajectoryLine.isEnabled(),
+        playerScale: TUNING.objectScales.playerDrone,
+      },
+      controls: {
+        start: "left_mouse_button on a target or enter",
+        aim: "mouse ray in perspective",
+        grapple: "hold left_mouse_button",
+        release: "release left_mouse_button",
+        camera:
+          "right_mouse_button drag, mouse wheel zoom, and mobile pinch zoom persist after release; v cycles views",
+        resetCamera: "only c or the HUD camera button returns to CHASE",
+        screenshot:
+          "t or the screenshot button captures the held view, then opens a save/share location prompt",
+        emergencyRelease: "e",
+        restart: "r or restart button",
+        pause: "escape",
+        fullscreen: "f",
+      },
+    };
+  }
+
+  dispose(): void {
+    this.closeScreenshotPreview("idle");
+    this.clearTouchGestureState();
+    this.releaseGrapple("dispose");
+    this.disposers.forEach((dispose) => dispose());
+    this.canvas.classList.remove("is-orbit-hook");
+    this.services.audio.setThruster(false);
+    this.earth.dispose();
+    this.scene.dispose();
+  }
+
+  private createInitialSimulation(): OrbitSimulationState {
+    const bodies: OrbitBody3D[] = [
+      createCircularOrbitBody(
+        {
+          id: PLAYER_ID,
+          mass: 1,
+          radius: PHYSICS.orbitRadius,
+          angleRadians: 0,
+          orbitNormal: { x: 0, y: 1, z: 0 },
+          radialDirection: { x: 1, y: 0, z: 0 },
+        },
+        PHYSICS,
+      ),
+      ...TARGETS.map((target) =>
+        createCircularOrbitBody(
+          {
+            id: target.id,
+            mass: target.mass,
+            radius: target.orbitRadius,
+            angleRadians: target.angleRadians,
+            orbitNormal: target.orbitNormal,
+            radialDirection: { x: 1, y: 0, z: 0 },
+          },
+          PHYSICS,
+        ),
+      ),
+    ];
+    return createOrbitSimulation(bodies);
+  }
+
+  private reset(): void {
+    this.closeScreenshotPreview("idle");
+    this.clearTouchGestureState();
+    this.releaseGrapple("restart");
+    this.simulation = this.createInitialSimulation();
+    this.phase = "ready";
+    this.paused = false;
+    this.pointerHeld = false;
+    this.pointerInitialized = false;
+    this.selectedTarget = null;
+    this.cameraDragging = false;
+    this.cameraPointerId = null;
+    this.cameraMode = TUNING.camera.defaultMode;
+    this.freeLook = resetOrbitFreeLook();
+    this.cameraFrame = null;
+    this.cameraPose = null;
+    this.grappleState = "idle";
+    this.pendingTargetId = null;
+    this.hookFlightElapsedS = 0;
+    this.hookFlightDurationS = 0;
+    this.tetherDurationS = 0;
+    this.accumulatedHookImpulse = 0;
+    this.currentTension = 0;
+    this.lastTransition = "ready";
+    this.lastRelease = null;
+    this.lastCollection = null;
+    this.lastImpact = null;
+    this.resources = 0;
+    this.collectionCount = 0;
+    this.score = 0;
+    this.flowMultiplier = 1;
+    this.lastFlowEventAtS = null;
+    this.collectionGoalReachedAtS = null;
+    this.durability = createDurabilityState(PLAYER_MAX_HULL, {
+      criticalThreshold: 1,
+    });
+    this.impactInvulnerabilityS = 0;
+    this.missileWarningSuppressS = 0;
+    this.missileState = createOrbitMissileState();
+    this.missileVisual.setEnabled(false);
+    this.missileWarningLine.setEnabled(false);
+    this.missileWarningMarker.setEnabled(false);
+    this.missileLaunchMarker.setEnabled(false);
+    this.missileTrailLine.setEnabled(false);
+    this.missileDetonation.setEnabled(false);
+    this.missileTrail = Array.from(
+      { length: MISSILE_TRAIL_SAMPLE_COUNT },
+      () => toBabylon(this.playerBody().position),
+    );
+    this.targetRespawnAtS.clear();
+    this.targetRespawnCount.clear();
+    this.sceneryActiveCount =
+      ORBIT_SPAWN_DENSITY_BUDGET.scenery.visible.target;
+    this.densityAuditAccumulatorS = Number.POSITIVE_INFINITY;
+    this.feedbackPulseRemainingS = 0;
+    this.feedbackPulse.setEnabled(false);
+    this.collectedCargoVisuals.forEach((cargo) =>
+      cargo.setEnabled(false),
+    );
+    TARGETS.forEach((definition) =>
+      this.setTargetActive(definition.id, true),
+    );
+    this.previousRadial = { x: 1, y: 0, z: 0 };
+    this.lapProgress = createOrbitLapProgress();
+    this.dangerExposureS = 0;
+    this.dangerState = "safe";
+    this.trailSampleAccumulatorS = 0;
+    this.trajectoryAccumulatorS = Number.POSITIVE_INFINITY;
+    const initial = toBabylon(this.playerBody().position);
+    this.trail = Array.from({ length: 80 }, () => initial.clone());
+    this.trailLine = MeshBuilder.CreateLines(
+      "orbit-3d-player-trail",
+      { points: this.trail, instance: this.trailLine },
+      this.scene,
+    );
+    this.resetCamera();
+    this.lastTransition = "ready";
+    this.modalLayer.hidden = true;
+    this.tutorial.classList.remove("is-hidden");
+    this.syncVisuals(0, true);
+    this.updateHud(true);
+  }
+
+  private startRun(): void {
+    if (this.phase !== "ready") return;
+    this.phase = "running";
+    this.previousRadial = normalizeVector3(this.playerBody().position);
+    this.lastTransition = "run-started";
+  }
+
+  private finishRun(
+    outcome: "complete" | "failed" | "crashed",
+  ): void {
+    if (
+      this.phase === "complete" ||
+      this.phase === "failed" ||
+      this.phase === "crashed"
+    ) {
+      return;
+    }
+    this.pointerHeld = false;
+    this.clearTouchGestureState();
+    this.releaseGrapple(outcome);
+    this.phase = outcome;
+    this.paused = false;
+    this.modalLayer.hidden = false;
+    this.modalTitle.textContent =
+      outcome === "complete"
+        ? "궤도 수집 완료"
+        : outcome === "failed"
+          ? "수집 목표 미달"
+          : this.durability.status === "destroyed"
+            ? "MUNCH-01 파괴"
+            : "궤도 상실";
+    if (outcome === "complete") {
+      this.modalCopy.textContent =
+        `자원 ${this.resources}/${this.collectionGoal}, 흡수 ${this.collectionCount}회, ` +
+        `점수 ${this.score}로 ${this.stageProfile.displayName} 구간을 완료했습니다.`;
+    } else if (outcome === "failed") {
+      this.modalCopy.textContent =
+        `자원 ${this.resources}/${this.collectionGoal}. 먹이는 끝까지 당겨 흡수하고 ` +
+        "황색 앵커와 미사일은 충돌 전에 피해야 합니다.";
+    } else {
+      this.modalCopy.textContent =
+        this.durability.status === "destroyed"
+          ? "금지 앵커 또는 지구 방위 미사일 충돌로 내구도가 소진됐습니다."
+          : "갈고리 반동으로 안전 궤도를 벗어났습니다.";
+    }
+    this.modalPrimary.textContent = "3D 다시 시작";
+    this.lastTransition = outcome;
+    this.services.audio.playCue(outcome === "complete" ? "event" : "impact");
+  }
+
+  private updateDangerState(deltaS: number): void {
+    const player = this.playerBody();
+    const radius = magnitudeVector3(player.position);
+    const directCollisionRadius =
+      PHYSICS.earthRadius +
+      TUNING.objectScales.playerDrone.collisionRadius;
+    if (radius <= directCollisionRadius) {
+      this.finishRun("crashed");
+      return;
+    }
+
+    const metrics = calculateOrbitMetrics3D(
+      player.position,
+      player.velocity,
+      PHYSICS.gravityMu,
+    );
+    if (!metrics.bound) {
+      this.dangerState = "unbound";
+    } else if (metrics.periapsis < TUNING.orbit.innerDangerRadius) {
+      this.dangerState = "inner-warning";
+    } else if (
+      metrics.apoapsis !== null &&
+      metrics.apoapsis > TUNING.orbit.outerDangerRadius
+    ) {
+      this.dangerState = "outer-warning";
+    } else {
+      this.dangerState = "safe";
+    }
+
+    const outsideActualDanger =
+      radius < TUNING.orbit.innerDangerRadius ||
+      radius > TUNING.orbit.outerDangerRadius;
+    const insideActivityBand =
+      radius >= TUNING.orbit.activityRadius.min &&
+      radius <= TUNING.orbit.activityRadius.max;
+    if (outsideActualDanger) {
+      this.dangerExposureS += deltaS;
+    } else if (insideActivityBand) {
+      this.dangerExposureS = Math.max(
+        0,
+        this.dangerExposureS - deltaS * 2,
+      );
+    }
+    if (this.dangerExposureS >= DANGER_GRACE_SECONDS) {
+      this.finishRun("crashed");
+    }
+  }
+
+  private updateMoonScenery(): void {
+    this.moonSceneryState = computeMoonSceneryState(
+      this.visualElapsedS,
+    );
+    this.moon.position.copyFrom(
+      toBabylon(this.moonSceneryState.position),
+    );
+    const rotation = Quaternion.RotationAxis(
+      this.moonSpinAxis,
+      this.moonSceneryState.rotationAngleRadians,
+    );
+    this.moon.rotationQuaternion?.copyFrom(rotation);
+  }
+
+  private updateTargetRespawns(): void {
+    const now = this.simulation.elapsedSeconds;
+    for (const definition of TARGETS) {
+      const respawnAtS = this.targetRespawnAtS.get(definition.id);
+      if (respawnAtS === undefined || now + 1e-6 < respawnAtS) {
+        continue;
+      }
+      if (this.bodyByIdOrNull(definition.id) !== null) {
+        this.targetRespawnAtS.delete(definition.id);
+        continue;
+      }
+
+      const player = this.playerBody();
+      const respawned = createCircularOrbitBody(
+        {
+          id: definition.id,
+          mass: definition.mass,
+          radius: definition.orbitRadius,
+          angleRadians: definition.respawnAheadRadians,
+          orbitNormal: definition.orbitNormal,
+          radialDirection: player.position,
+        },
+        PHYSICS,
+      );
+      this.simulation = {
+        ...this.simulation,
+        bodies: [...this.simulation.bodies, respawned],
+      };
+      this.targetRespawnAtS.delete(definition.id);
+      this.targetRespawnCount.set(
+        definition.id,
+        (this.targetRespawnCount.get(definition.id) ?? 0) + 1,
+      );
+      this.setTargetActive(definition.id, true);
+      this.lastTransition = `target-respawned:${definition.id}`;
+    }
+  }
+
+  private resolveTargetContacts(): void {
+    for (const definition of TARGETS) {
+      const target = this.bodyByIdOrNull(definition.id);
+      if (target === null) continue;
+      const player = this.playerBody();
+      const dimensions = targetDimensions(definition);
+
+      if (definition.interaction === "food") {
+        const hook = this.simulation.hook;
+        const intakeArmed =
+          this.grappleState === "latched" &&
+          this.pointerHeld &&
+          hook?.bodyBId === definition.id &&
+          hook.length <= hook.minLength + 0.08;
+        if (!intakeArmed) continue;
+        const contact = detectBodyContact(
+          player,
+          TUNING.objectScales.playerDrone.visualDiameter / 2,
+          target,
+          dimensions.visualDiameter / 2,
+          FOOD_INTAKE_TOLERANCE,
+        );
+        if (contact.isContact) {
+          this.absorbTarget(definition);
+          return;
+        }
+        continue;
+      }
+
+      const approach = computeCollisionApproach(
+        player,
+        TUNING.objectScales.playerDrone.collisionRadius,
+        target,
+        dimensions.collisionRadius,
+        CONTACT_TOLERANCE,
+      );
+      const hook = this.simulation.hook;
+      const fullyReeledAnchor =
+        this.grappleState === "latched" &&
+        this.pointerHeld &&
+        hook?.bodyBId === definition.id &&
+        hook.length <= hook.minLength + 0.08;
+      const reelCollision = detectBodyContact(
+        player,
+        TUNING.objectScales.playerDrone.visualDiameter / 2,
+        target,
+        dimensions.visualDiameter / 2,
+        ANCHOR_REEL_COLLISION_TOLERANCE,
+      );
+      if (
+        (approach.isContact ||
+          (fullyReeledAnchor && reelCollision.isContact)) &&
+        this.impactInvulnerabilityS <= 0 &&
+        (approach.approachSpeed > 0.05 ||
+          fullyReeledAnchor)
+      ) {
+        this.applyAnchorImpact(definition, approach.approachSpeed);
+        return;
+      }
+    }
+  }
+
+  private absorbTarget(definition: TargetDefinition): void {
+    const target = this.bodyByIdOrNull(definition.id);
+    if (target === null || definition.interaction !== "food") return;
+    const playerBefore = this.playerBody();
+    const now = this.simulation.elapsedSeconds;
+
+    this.pointerHeld = false;
+    this.releaseGrapple("absorbed");
+    this.simulation = collectOrbitBody(
+      this.simulation,
+      PLAYER_ID,
+      definition.id,
+      { velocityMode: "preserve-collector-velocity" },
+    );
+    const playerAfter = this.playerBody();
+    const continuedFlow =
+      this.lastFlowEventAtS !== null &&
+      now - this.lastFlowEventAtS <= FLOW_WINDOW_SECONDS;
+    this.flowMultiplier = continuedFlow
+      ? Math.min(FLOW_MAX, this.flowMultiplier + FLOW_STEP)
+      : 1;
+    this.lastFlowEventAtS = now;
+    this.resources += definition.resourceYield;
+    this.collectionCount += 1;
+    if (
+      this.resources >= this.collectionGoal &&
+      this.collectionGoalReachedAtS === null
+    ) {
+      this.collectionGoalReachedAtS = now;
+    }
+    this.score += Math.round(
+      definition.resourceYield * 100 * this.flowMultiplier,
+    );
+    this.lastCollection = {
+      atS: now,
+      targetId: definition.id,
+      resourceYield: definition.resourceYield,
+      playerMassBefore: playerBefore.mass,
+      playerMassAfter: playerAfter.mass,
+      playerVelocityBefore: { ...playerBefore.velocity },
+      playerVelocityAfter: { ...playerAfter.velocity },
+    };
+    this.lastTransition = `absorbed:${definition.id}`;
+    this.targetRespawnAtS.set(
+      definition.id,
+      now + definition.respawnDelaySeconds,
+    );
+    this.setTargetActive(definition.id, false);
+    this.selectedTarget = null;
+    this.pendingTargetId = null;
+    this.collectedCargoVisuals.forEach((cargo, index) => {
+      cargo.setEnabled(index < Math.min(6, this.collectionCount));
+    });
+    this.startFeedbackPulse("#5dffca");
+    this.services.audio.playCue("collect");
+    this.services.toast(
+      `${definition.label} 흡수 · 자원 +${definition.resourceYield} · 질량 ${playerAfter.mass.toFixed(2)}×`,
+      2200,
+    );
+
+    if (
+      this.resources >= this.collectionGoal &&
+      now >= this.extractionUnlockSeconds
+    ) {
+      this.finishRun("complete");
+    } else if (this.resources >= this.collectionGoal) {
+      this.services.toast(
+        `자원 목표 확보 · ${Math.max(0, this.extractionUnlockSeconds - now).toFixed(1)}초까지 생존`,
+        2600,
+      );
+    }
+  }
+
+  private applyAnchorImpact(
+    definition: TargetDefinition,
+    approachSpeed: number,
+  ): void {
+    const target = this.bodyByIdOrNull(definition.id);
+    if (target === null) return;
+    this.pointerHeld = false;
+    this.releaseGrapple("anchor-impact");
+    const player = this.playerBody();
+    const separation = subtractVector3(player.position, target.position);
+    const away =
+      magnitudeVector3(separation) > 1e-6
+        ? normalizeVector3(separation)
+        : normalizeVector3(player.position);
+    const kickSpeed = 2.8 + Math.min(2.2, approachSpeed * 0.35);
+    const kickedPlayer: OrbitBody3D = {
+      ...player,
+      position: addVector3(
+        player.position,
+        scaleVector3(away, CONTACT_TOLERANCE + 0.08),
+      ),
+      velocity: addVector3(
+        player.velocity,
+        scaleVector3(away, kickSpeed),
+      ),
+    };
+    this.simulation = {
+      ...this.simulation,
+      bodies: this.simulation.bodies.map((body) =>
+        body.id === PLAYER_ID ? kickedPlayer : body,
+      ),
+    };
+
+    const damage = applyDurabilityDamage(this.durability, 1);
+    this.durability = damage.next;
+    this.impactInvulnerabilityS = IMPACT_INVULNERABILITY_SECONDS;
+    this.missileWarningSuppressS = MISSILE_WARNING_SUPPRESS_SECONDS;
+    this.flowMultiplier = 1;
+    this.lastFlowEventAtS = null;
+    this.score = Math.max(0, this.score - 50);
+    this.lastImpact = {
+      atS: this.simulation.elapsedSeconds,
+      source: "anchor",
+      sourceId: definition.id,
+      approachSpeed,
+      hullAfter: this.durability.current,
+    };
+    this.lastTransition = `anchor-impact:${definition.id}`;
+    this.startFeedbackPulse("#ff645e");
+    this.services.audio.playCue("impact");
+    this.services.toast(
+      `${definition.label} 충돌 · HULL ${this.durability.current}/${this.durability.maximum}`,
+      2600,
+    );
+    if (damage.becameDestroyed) {
+      this.finishRun("crashed");
+    }
+  }
+
+  private updateEarthDefense(
+    deltaS: number,
+    playerStart: OrbitBody3D,
+    playerEnd: OrbitBody3D,
+  ): void {
+    const result = advanceOrbitMissileState(this.missileState, {
+      deltaSeconds: deltaS,
+      playerStart: {
+        position: playerStart.position,
+        velocity: playerStart.velocity,
+        collisionRadius:
+          TUNING.objectScales.playerDrone.collisionRadius,
+      },
+      playerEnd: {
+        position: playerEnd.position,
+        velocity: playerEnd.velocity,
+        collisionRadius:
+          TUNING.objectScales.playerDrone.collisionRadius,
+      },
+      suppressNewWarnings:
+        this.dangerExposureS > 0 ||
+        this.missileWarningSuppressS > 0,
+    });
+    this.missileState = result.state;
+    result.events.forEach((event) =>
+      this.handleEarthDefenseEvent(event),
+    );
+  }
+
+  private handleEarthDefenseEvent(event: OrbitMissileEvent): void {
+    if (event.type === "warning-started") {
+      this.lastTransition = `missile-warning:${event.missileId}`;
+      this.services.audio.playCue("alert");
+      this.services.toast(
+        "⚠ 지구 방위군 발사 예고 · 갈고리로 진행 방향을 바꾸세요",
+        2600,
+      );
+      return;
+    }
+    if (event.type === "launched") {
+      this.lastTransition = `missile-launched:${event.missileId}`;
+      this.missileTrail = Array.from(
+        { length: MISSILE_TRAIL_SAMPLE_COUNT },
+        () => toBabylon(event.position),
+      );
+      this.services.audio.playCue("alert");
+      return;
+    }
+    if (event.type === "near-miss") {
+      this.flowMultiplier = Math.min(
+        FLOW_MAX,
+        this.flowMultiplier + FLOW_STEP,
+      );
+      this.lastFlowEventAtS = event.atSeconds;
+      this.score += Math.round(150 * this.flowMultiplier);
+      this.lastTransition = `missile-near-miss:${event.missileId}`;
+      this.startFeedbackPulse("#ffd166");
+      this.services.audio.playCue("event");
+      this.services.toast(
+        `미사일 회피 · +${Math.round(150 * this.flowMultiplier)} · 최근접 ${event.closestApproach.toFixed(1)} GU`,
+        2200,
+      );
+      return;
+    }
+    if (event.type === "impact") {
+      this.applyMissileImpact(event);
+      return;
+    }
+    if (event.type === "expired") {
+      this.lastTransition = `missile-expired:${event.missileId}:${event.reason}`;
+      return;
+    }
+    this.lastTransition = `missile-despawned:${event.missileId}`;
+  }
+
+  private applyMissileImpact(
+    event: Extract<OrbitMissileEvent, { readonly type: "impact" }>,
+  ): void {
+    if (this.impactInvulnerabilityS > 0) {
+      this.lastTransition = `missile-impact-guarded:${event.missileId}`;
+      return;
+    }
+
+    this.pointerHeld = false;
+    this.releaseGrapple("missile-impact");
+    const player = this.playerBody();
+    const kickedPlayer: OrbitBody3D = {
+      ...player,
+      velocity: addVector3(
+        player.velocity,
+        scaleVector3(event.impulse, 1 / player.mass),
+      ),
+    };
+    this.simulation = {
+      ...this.simulation,
+      bodies: this.simulation.bodies.map((body) =>
+        body.id === PLAYER_ID ? kickedPlayer : body,
+      ),
+    };
+
+    const damage = applyDurabilityDamage(
+      this.durability,
+      event.damage,
+    );
+    this.durability = damage.next;
+    this.impactInvulnerabilityS = IMPACT_INVULNERABILITY_SECONDS;
+    this.missileWarningSuppressS = MISSILE_WARNING_SUPPRESS_SECONDS;
+    this.flowMultiplier = 1;
+    this.lastFlowEventAtS = null;
+    this.score = Math.max(0, this.score - 50);
+    this.lastImpact = {
+      atS: event.atSeconds,
+      source: "missile",
+      sourceId: event.missileId,
+      approachSpeed: event.relativeSpeed,
+      hullAfter: this.durability.current,
+    };
+    this.lastTransition = `missile-impact:${event.missileId}`;
+    this.startFeedbackPulse("#ff334d");
+    this.services.audio.playCue("impact");
+    this.services.toast(
+      `지구 방위 미사일 피격 · HULL ${this.durability.current}/${this.durability.maximum}`,
+      2600,
+    );
+    if (damage.becameDestroyed) {
+      this.finishRun("crashed");
+    }
+  }
+
+  private setTargetActive(targetId: string, active: boolean): void {
+    this.targetVisuals.get(targetId)?.setEnabled(active);
+    const pickVolume = this.targetPickVolumes.get(targetId);
+    if (pickVolume) {
+      pickVolume.isPickable = active;
+      pickVolume.visibility =
+        active && this.cameraMode === "TACTICAL" ? 0.16 : 0;
+    }
+    if (!active) {
+      this.targetLabels.get(targetId)?.setEnabled(false);
+      this.targetMarkers.get(targetId)?.mesh.setEnabled(false);
+      this.visibleTargetMarkerIds.delete(targetId);
+      this.targetMarkerDistanceBands.delete(targetId);
+      if (this.selectedTarget === targetId) this.selectedTarget = null;
+      if (this.pendingTargetId === targetId) this.pendingTargetId = null;
+    }
+  }
+
+  private startFeedbackPulse(hex: string): void {
+    this.feedbackPulse.position.copyFrom(
+      toBabylon(this.playerBody().position),
+    );
+    this.feedbackPulse.scaling.setAll(0.8);
+    const pulseColor = color(hex);
+    this.feedbackPulseMaterial.diffuseColor.copyFrom(pulseColor);
+    this.feedbackPulseMaterial.emissiveColor.copyFrom(pulseColor);
+    this.feedbackPulseMaterial.alpha = 0.82;
+    this.feedbackPulseRemainingS = 0.55;
+    this.feedbackPulse.setEnabled(true);
+  }
+
+  private updateFeedbackPulse(deltaS: number): void {
+    if (this.feedbackPulseRemainingS <= 0) {
+      this.feedbackPulse.setEnabled(false);
+      return;
+    }
+    this.feedbackPulseRemainingS = Math.max(
+      0,
+      this.feedbackPulseRemainingS - Math.max(0, deltaS),
+    );
+    const progress = 1 - this.feedbackPulseRemainingS / 0.55;
+    this.feedbackPulse.position.copyFrom(
+      toBabylon(this.playerBody().position),
+    );
+    this.feedbackPulse.scaling.setAll(0.8 + progress * 2.5);
+    this.feedbackPulseMaterial.alpha = (1 - progress) * 0.82;
+    if (this.feedbackPulseRemainingS <= 0) {
+      this.feedbackPulse.setEnabled(false);
+    }
+  }
+
+  private updateOrbitProgress(): void {
+    const current = normalizeVector3(this.playerBody().position);
+    const delta = signedOrbitAngleDelta(
+      this.previousRadial,
+      current,
+      { x: 0, y: 1, z: 0 },
+    );
+    if (Number.isFinite(delta)) {
+      this.lapProgress = advanceOrbitLapProgress(
+        this.lapProgress,
+        delta,
+      ).progress;
+    }
+    this.previousRadial = current;
+  }
+
+  private beginHook(): void {
+    const selected = this.selectedTarget;
+    if (!selected) {
+      this.lastTransition = "hook-missed";
+      return;
+    }
+    const player = this.playerBody();
+    const target = this.bodyByIdOrNull(selected);
+    if (target === null) {
+      this.selectedTarget = null;
+      this.lastTransition = "hook-target-inactive";
+      return;
+    }
+    const distance = magnitudeVector3(
+      subtractVector3(target.position, player.position),
+    );
+    if (distance > HOOK_RANGE || this.isEarthOccluded(target.position)) {
+      this.lastTransition = "hook-blocked";
+      return;
+    }
+    this.pendingTargetId = selected;
+    this.grappleState = "flying";
+    this.hookFlightElapsedS = 0;
+    this.hookFlightStart = { ...player.position };
+    this.hookFlightEnd = { ...target.position };
+    this.hookFlightDurationS = Math.max(
+      TUNING.hook.targetFlightTimeSeconds.min,
+      Math.min(
+        TUNING.hook.targetFlightTimeSeconds.max,
+        distance / HOOK_FLIGHT_SPEED,
+      ),
+    );
+    this.lastTransition = `hook-fired:${selected}`;
+    this.hookHead.setEnabled(true);
+    this.ropeTube.setEnabled(true);
+    this.services.audio.playCue("comms");
+  }
+
+  private updateHookFlight(deltaS: number): void {
+    if (
+      this.grappleState !== "flying" ||
+      !this.pendingTargetId ||
+      !this.pointerHeld
+    ) {
+      return;
+    }
+    this.hookFlightElapsedS += deltaS;
+    const target = this.bodyByIdOrNull(this.pendingTargetId);
+    if (target === null) {
+      this.releaseGrapple("target-inactive");
+      return;
+    }
+    this.hookFlightEnd = { ...target.position };
+    if (this.hookFlightElapsedS < this.hookFlightDurationS) return;
+    const player = this.playerBody();
+    const distance = magnitudeVector3(
+      subtractVector3(target.position, player.position),
+    );
+    if (distance > HOOK_RANGE) {
+      this.releaseGrapple("target-left-range");
+      return;
+    }
+    this.simulation = attachHook(this.simulation, {
+      bodyAId: PLAYER_ID,
+      bodyBId: this.pendingTargetId,
+      length: distance,
+      minLength: Math.min(
+        this.minimumRopeLengthFor(this.pendingTargetId),
+        distance,
+      ),
+      reelSpeed: HOOK_REEL_SPEED,
+      stiffness: HOOK_STIFFNESS,
+      damping: HOOK_DAMPING,
+      ...(TARGET_BY_ID.get(this.pendingTargetId)?.interaction === "food"
+        ? {
+            tangentialCapture: {
+              timeConstantSeconds:
+                TUNING.hook.foodTangentialCaptureTimeConstantSeconds,
+              range: TUNING.hook.foodTangentialCaptureRange,
+            },
+          }
+        : {}),
+    });
+    this.grappleState = "latched";
+    this.lastTransition = `hook-latched:${this.pendingTargetId}`;
+    this.tetherDurationS = 0;
+    this.accumulatedHookImpulse = 0;
+    this.services.audio.playCue("collect");
+    this.services.audio.setThruster(true);
+    this.tutorial.classList.add("is-hidden");
+  }
+
+  private releaseGrapple(reason: string): void {
+    const targetId =
+      this.simulation?.hook?.bodyBId ?? this.pendingTargetId;
+    if (this.simulation?.hook) {
+      const hookForces = this.hookForces();
+      const before = { ...this.playerBody().velocity };
+      const captureEnabled =
+        this.simulation.hook.tangentialCapture !== undefined;
+      this.simulation = releaseHook(this.simulation);
+      const after = { ...this.playerBody().velocity };
+      if (targetId) {
+        this.lastRelease = {
+          atS: this.simulation.elapsedSeconds,
+          targetId,
+          playerVelocityBefore: before,
+          playerVelocityAfter: after,
+          captureEnabled,
+          relativeTangentialSpeed: hookForces?.tangentialSpeed ?? 0,
+          captureBlend: hookForces?.captureBlend ?? 0,
+          captureForce: hookForces?.captureForceMagnitude ?? 0,
+        };
+      }
+      this.services.audio.playCue("event");
+    }
+    if (this.grappleState !== "idle") {
+      this.lastTransition = `hook-released:${reason}`;
+    }
+    this.grappleState = "idle";
+    this.pendingTargetId = null;
+    this.hookFlightElapsedS = 0;
+    this.hookFlightDurationS = 0;
+    this.currentTension = 0;
+    this.services.audio.setThruster(false);
+    this.hookHead.setEnabled(false);
+    this.ropeTube.setEnabled(false);
+    if (
+      !this.pointerHeld &&
+      this.activeTouchPointers.size > 0 &&
+      this.touchGesture.kind === "grapple"
+    ) {
+      this.suppressTouchUntilAllReleased = true;
+      this.touchGesture = { kind: "await-release" };
+    }
+  }
+
+  private hookForces(): HookForcePair | null {
+    const hook = this.simulation.hook;
+    if (!hook) return null;
+    return computeHookForcePair(
+      this.bodyById(hook.bodyAId),
+      this.bodyById(hook.bodyBId),
+      hook,
+    );
+  }
+
+  private releaseTrajectory() {
+    return predictTrajectory(
+      releaseHook(this.simulation),
+      PLAYER_ID,
+      {},
+      PHYSICS,
+    );
+  }
+
+  private updateCamera(deltaS: number): void {
+    const desiredFocus = toBabylon(this.playerBody().position).scale(0.42);
+    const smoothing = 1 - Math.exp(-Math.max(0, deltaS) * 3.8);
+    Vector3.LerpToRef(
+      this.cameraFocus,
+      desiredFocus,
+      smoothing,
+      this.cameraFocus,
+    );
+    this.tacticalCamera.target.copyFrom(this.cameraFocus);
+
+    const player = this.playerBody();
+    this.cameraFrame = computeOrbitCameraFrame(
+      player.position,
+      player.velocity,
+      { previousFrame: this.cameraFrame },
+    );
+    if (this.cameraMode === "TACTICAL") {
+      if (this.scene.activeCamera !== this.tacticalCamera) {
+        this.scene.activeCamera = this.tacticalCamera;
+      }
+      this.setTacticalVisuals(true);
+      return;
+    }
+
+    const speedRatio =
+      magnitudeVector3(player.velocity) / TUNING.orbit.circularSpeed;
+    const speedFovOffsetDegrees = clamp((speedRatio - 1) * 12, 0, 6);
+    const desired = computeOrbitCameraPose({
+      mode: this.cameraMode,
+      playerPosition: player.position,
+      frame: this.cameraFrame,
+      freeLook: this.freeLook,
+      ...chaseBaseLook(this.cameraMode),
+      speedFovOffsetDegrees,
+    });
+    this.cameraPose =
+      this.cameraPose === null
+        ? desired
+        : smoothOrbitCameraPose(this.cameraPose, desired, deltaS);
+    this.applyFollowCameraPose(this.cameraPose);
+    if (this.scene.activeCamera !== this.followCamera) {
+      this.scene.activeCamera = this.followCamera;
+    }
+    this.setTacticalVisuals(false);
+  }
+
+  private resetCamera(): void {
+    this.tacticalCamera.alpha = CAMERA_DEFAULT.alpha;
+    this.tacticalCamera.beta = CAMERA_DEFAULT.beta;
+    this.tacticalCamera.radius = CAMERA_DEFAULT.radius;
+    this.cameraFocus.copyFrom(
+      toBabylon(this.playerBody().position).scale(0.42),
+    );
+    this.tacticalCamera.target.copyFrom(this.cameraFocus);
+    this.cameraMode = "CHASE";
+    this.freeLook = resetOrbitFreeLook();
+    this.zoomInputSource = "none";
+    const player = this.playerBody();
+    this.cameraFrame = computeOrbitCameraFrame(
+      player.position,
+      player.velocity,
+      { previousFrame: this.cameraFrame },
+    );
+    this.cameraPose = computeOrbitCameraPose({
+      mode: "CHASE",
+      playerPosition: player.position,
+      frame: this.cameraFrame,
+      freeLook: this.freeLook,
+      ...chaseBaseLook("CHASE"),
+    });
+    this.applyFollowCameraPose(this.cameraPose);
+    this.scene.activeCamera = this.followCamera;
+    this.setTacticalVisuals(false);
+    this.lastTransition = "camera-reset:CHASE";
+  }
+
+  private cycleCameraMode(): void {
+    const cycle = TUNING.camera.modeCycle;
+    const currentIndex = cycle.indexOf(this.cameraMode);
+    const next = cycle[(currentIndex + 1) % cycle.length] ?? "CHASE";
+    const previousMode = this.cameraMode;
+    this.cameraMode = next;
+    this.freeLook = resetOrbitFreeLook();
+    this.zoomInputSource = "none";
+    if (next === "TACTICAL") {
+      this.scene.activeCamera = this.tacticalCamera;
+      this.setTacticalVisuals(true);
+    } else {
+      const player = this.playerBody();
+      this.cameraFrame = computeOrbitCameraFrame(
+        player.position,
+        player.velocity,
+        { previousFrame: this.cameraFrame },
+      );
+      const desired = computeOrbitCameraPose({
+        mode: next,
+        playerPosition: player.position,
+        frame: this.cameraFrame,
+        freeLook: this.freeLook,
+        ...chaseBaseLook(next),
+      });
+      this.cameraPose =
+        previousMode === "TACTICAL" || this.cameraPose === null
+          ? desired
+          : this.cameraPose;
+      this.applyFollowCameraPose(this.cameraPose);
+      this.scene.activeCamera = this.followCamera;
+      this.setTacticalVisuals(false);
+    }
+    this.lastTransition = `camera-mode:${next}`;
+    this.updateHud(true);
+  }
+
+  private applyFollowCameraPose(pose: OrbitCameraPose): void {
+    this.followCamera.position.copyFrom(toBabylon(pose.position));
+    this.followCamera.upVector.copyFrom(toBabylon(pose.up));
+    this.followCamera.fov = (pose.fovDegrees * Math.PI) / 180;
+    this.followCamera.setTarget(toBabylon(pose.target));
+  }
+
+  private setTacticalVisuals(enabled: boolean): void {
+    this.playerOrbitLine.setEnabled(enabled);
+    this.targetOrbitLines.forEach((line) => line.setEnabled(enabled));
+    this.targetPickVolumes.forEach((volume) => {
+      const targetId =
+        typeof volume.metadata?.hookTargetId === "string"
+          ? (volume.metadata.hookTargetId as string)
+          : null;
+      volume.visibility =
+        enabled &&
+        targetId !== null &&
+        this.bodyByIdOrNull(targetId) !== null
+          ? 0.16
+          : 0;
+    });
+  }
+
+  private syncVisuals(deltaS: number, forceTrajectory = false): void {
+    for (const body of this.simulation.bodies) {
+      const visual =
+        body.id === PLAYER_ID
+          ? this.playerVisual
+          : this.targetVisuals.get(body.id);
+      if (!visual) continue;
+      visual.position.copyFrom(toBabylon(body.position));
+    }
+
+    this.orientPlayer();
+    this.spinTargets(deltaS);
+    this.updateSceneryVisuals(deltaS);
+    this.updateMissileVisuals();
+
+    if (!this.pointerInitialized) {
+      const rect = this.canvas.getBoundingClientRect();
+      const preferredBody = TARGETS.map((definition) =>
+        this.bodyByIdOrNull(definition.id),
+      ).find((body) => body !== null);
+      const preferred =
+        preferredBody === undefined
+          ? null
+          : this.projectToScreen(preferredBody.position);
+      this.pointerCanvas = {
+        x:
+          preferred?.visible === true
+            ? preferred.x
+            : rect.width * 0.5,
+        y:
+          preferred?.visible === true
+            ? preferred.y
+            : rect.height * 0.5,
+      };
+      this.pointerInitialized = preferred?.visible === true;
+    }
+
+    if (this.touchGesture.kind === "idle") {
+      this.updateSelection();
+    } else {
+      this.updateReticleState();
+    }
+    this.updateTargetMarkers();
+    this.updateLabels();
+    this.updateAimVisual();
+    this.updateRopeVisual();
+    this.updateTrailVisual(deltaS);
+    this.trajectoryAccumulatorS += deltaS;
+    if (forceTrajectory || this.trajectoryAccumulatorS >= 0.12) {
+      this.trajectoryAccumulatorS = 0;
+      this.updateTrajectoryVisual();
+    }
+  }
+
+  private orientPlayer(): void {
+    const player = this.playerBody();
+    const forward = toBabylon(player.velocity).normalize();
+    const outward = toBabylon(player.position).normalize();
+    let right = Vector3.Cross(outward, forward);
+    if (right.lengthSquared() < 1e-6) right = Vector3.Right();
+    right.normalize();
+    const up = Vector3.Cross(forward, right).normalize();
+    this.playerVisual.rotationQuaternion =
+      Quaternion.FromLookDirectionLH(forward, up);
+  }
+
+  private spinTargets(deltaS: number): void {
+    TARGETS.forEach((definition, index) => {
+      const visual = this.targetVisuals.get(definition.id);
+      if (!visual) return;
+      const direction = index % 2 === 0 ? 1 : -1;
+      visual.rotation.x += deltaS * (0.26 + index * 0.08) * direction;
+      visual.rotation.y += deltaS * (0.18 + index * 0.06);
+      visual.rotation.z += deltaS * 0.12 * direction;
+    });
+  }
+
+  private visibleBehaviorTargetCount(): number {
+    let visible = 0;
+    for (const definition of TARGETS) {
+      const body = this.bodyByIdOrNull(definition.id);
+      if (body === null) continue;
+      const projection = this.projectToScreen(body.position);
+      if (projection.visible && !projection.occluded) visible += 1;
+    }
+    return visible;
+  }
+
+  private visibleSceneryCount(): number {
+    let visible = 0;
+    for (const visual of this.sceneryVisuals.values()) {
+      if (!visual.isEnabled()) continue;
+      const projection = this.projectToScreen({
+        x: visual.position.x,
+        y: visual.position.y,
+        z: visual.position.z,
+      });
+      if (projection.visible && !projection.occluded) visible += 1;
+    }
+    return visible;
+  }
+
+  private updateSceneryVisuals(deltaS: number): void {
+    this.densityAuditAccumulatorS += Math.max(0, deltaS);
+    if (this.cameraMode === "TACTICAL") {
+      this.sceneryActiveCount = 0;
+    } else if (
+      this.densityAuditAccumulatorS >=
+      ORBIT_SPAWN_DENSITY_BUDGET.auditIntervalSeconds
+    ) {
+      this.densityAuditAccumulatorS = 0;
+      const behaviorVisible = this.visibleBehaviorTargetCount();
+      this.sceneryActiveCount = Math.round(
+        clamp(
+          ORBIT_SPAWN_DENSITY_BUDGET.screen.totalVisible.target -
+            behaviorVisible,
+          ORBIT_SPAWN_DENSITY_BUDGET.scenery.visible.min,
+          ORBIT_SPAWN_DENSITY_BUDGET.scenery.visible.max,
+        ),
+      );
+    }
+
+    const camera = this.activeCamera();
+    const forward = camera.getForwardRay().direction.normalize();
+    const right = camera.getDirection(Vector3.Right()).normalize();
+    const up = camera.getDirection(Vector3.Up()).normalize();
+    const viewport = this.canvas.getBoundingClientRect();
+    const aspect = Math.max(0.5, viewport.width / Math.max(1, viewport.height));
+
+    for (const slot of ORBIT_SCENERY_SLOTS) {
+      const visual = this.sceneryVisuals.get(slot.id);
+      if (!visual) continue;
+      const active =
+        this.cameraMode !== "TACTICAL" &&
+        slot.slotIndex < this.sceneryActiveCount;
+      visual.setEnabled(active);
+      if (!active) continue;
+
+      const laneIndex = Math.floor(
+        slot.slotIndex / 8,
+      );
+      const phase =
+        slot.initialAheadDegrees * DEGREES_TO_RADIANS +
+        laneIndex * 0.91;
+      const drift =
+        this.visualElapsedS * (0.11 + slot.angularSpeedRatio * 0.045);
+      const anchorX = clamp(
+        slot.preferredScreenAnchor.x +
+          Math.cos(phase + drift) * (0.038 + laneIndex * 0.005),
+        0.055,
+        0.945,
+      );
+      const anchorY = clamp(
+        slot.preferredScreenAnchor.y +
+          Math.sin(phase * 1.31 + drift * 0.8) *
+            (0.032 + laneIndex * 0.004),
+        0.055,
+        0.845,
+      );
+      const depth =
+        31 +
+        laneIndex * 3.25 +
+        (slot.orbitRadius - 149) * 0.025;
+      const halfHeight = Math.tan(camera.fov / 2) * depth;
+      const halfWidth = halfHeight * aspect;
+      const screenX = anchorX * 2 - 1;
+      const screenY = 1 - anchorY * 2;
+      visual.position.copyFrom(
+        camera.position
+          .add(forward.scale(depth))
+          .add(right.scale(screenX * halfWidth))
+          .add(up.scale(screenY * halfHeight)),
+      );
+      visual.rotation.x +=
+        deltaS * slot.spinRadiansPerSecond * 0.63;
+      visual.rotation.y += deltaS * slot.spinRadiansPerSecond;
+      visual.rotation.z +=
+        deltaS * slot.spinRadiansPerSecond * 0.37;
+      visual.scaling.setAll(
+        slot.visualScale * (0.86 + depth * 0.0045),
+      );
+    }
+  }
+
+  private focusTargetId(): string | null {
+    return (
+      this.simulation.hook?.bodyBId ??
+      this.pendingTargetId ??
+      this.selectedTarget
+    );
+  }
+
+  private targetApparentRadiusPixels(
+    definition: TargetDefinition,
+    bodyPosition: PhysicsVector3,
+  ): number {
+    const camera = this.activeCamera();
+    const viewportHeight = Math.max(
+      1,
+      this.canvas.getBoundingClientRect().height,
+    );
+    const distanceFromCamera = Vector3.Distance(
+      camera.position,
+      toBabylon(bodyPosition),
+    );
+    const visibleWorldHeight =
+      2 * Math.max(0.001, distanceFromCamera) * Math.tan(camera.fov / 2);
+    return clamp(
+      ((targetDimensions(definition).visualDiameter / 2) /
+        Math.max(0.001, visibleWorldHeight)) *
+        viewportHeight,
+      0,
+      512,
+    );
+  }
+
+  private targetReadabilityCandidates(): OrbitTargetReadabilityCandidate[] {
+    const player = this.playerBody();
+    const focusTargetId = this.focusTargetId();
+    const grappleTargetId =
+      this.simulation.hook?.bodyBId ?? this.pendingTargetId;
+    return TARGETS.map((definition) => {
+      const body = this.bodyByIdOrNull(definition.id);
+      if (body === null) {
+        return {
+          id: definition.id,
+          role: definition.interaction,
+          worldDistance: 0,
+          screen: { x: 0, y: 0 },
+          apparentRadiusPx: 0,
+          resourceYield: definition.resourceYield,
+          active: false,
+          visible: false,
+          occluded: false,
+          focused: focusTargetId === definition.id,
+          selected: this.selectedTarget === definition.id,
+          grappled: grappleTargetId === definition.id,
+        };
+      }
+      const projection = this.projectToScreen(body.position);
+      const screenX = Number.isFinite(projection.x)
+        ? projection.x
+        : 0;
+      const screenY = Number.isFinite(projection.y)
+        ? projection.y
+        : 0;
+      return {
+        id: definition.id,
+        role: definition.interaction,
+        worldDistance: magnitudeVector3(
+          subtractVector3(body.position, player.position),
+        ),
+        screen: { x: screenX, y: screenY },
+        apparentRadiusPx: this.targetApparentRadiusPixels(
+          definition,
+          body.position,
+        ),
+        resourceYield: definition.resourceYield,
+        active: true,
+        visible: projection.visible,
+        occluded: projection.occluded,
+        focused: focusTargetId === definition.id,
+        selected: this.selectedTarget === definition.id,
+        grappled: grappleTargetId === definition.id,
+      };
+    });
+  }
+
+  private updateTargetMarkers(): void {
+    const selection = selectOrbitTargetIndicators(
+      this.targetReadabilityCandidates(),
+      {
+        hookRange: HOOK_RANGE,
+        markerBudget:
+          ORBIT_SPAWN_DENSITY_BUDGET.screen.markerMaximum,
+        labelBudget: 1,
+      },
+    );
+    const markerEntries = new Map(
+      selection.markers.map((entry) => [entry.id, entry]),
+    );
+    const camera = this.activeCamera();
+    const viewportHeight = Math.max(
+      1,
+      this.canvas.getBoundingClientRect().height,
+    );
+    const focusTargetId = this.focusTargetId();
+    this.visibleTargetMarkerIds.clear();
+    this.targetMarkerDistanceBands.clear();
+
+    for (const definition of TARGETS) {
+      const marker = this.targetMarkers.get(definition.id);
+      const entry = markerEntries.get(definition.id);
+      const body = this.bodyByIdOrNull(definition.id);
+      if (!marker || !entry || body === null) {
+        marker?.mesh.setEnabled(false);
+        continue;
+      }
+
+      const bodyPosition = toBabylon(body.position);
+      const focused = focusTargetId === definition.id;
+      const markerPixelDiameter = focused
+        ? TARGET_MARKER_FOCUS_PIXEL_DIAMETER
+        : TARGET_MARKER_PIXEL_DIAMETER;
+      const markerWorldDiameter = computePrototypeLabelWorldHeight({
+        distanceFromCamera: Vector3.Distance(
+          camera.position,
+          bodyPosition,
+        ),
+        verticalFovRadians: camera.fov,
+        viewportHeightPixels: viewportHeight,
+        targetPixelHeight: markerPixelDiameter,
+        minimumWorldHeight: 0.8,
+        maximumWorldHeight: 18,
+      });
+      const bodyEnvelope =
+        targetDimensions(definition).visualDiameter * 1.18;
+      const pulse =
+        focused ? 1 + Math.sin(this.visualElapsedS * 6) * 0.06 : 1;
+      marker.mesh.position.copyFrom(bodyPosition);
+      const boundedBodyEnvelope = Math.min(
+        bodyEnvelope,
+        markerWorldDiameter * 1.45,
+      );
+      marker.mesh.scaling.setAll(
+        Math.max(markerWorldDiameter, boundedBodyEnvelope) * pulse,
+      );
+      marker.material.alpha =
+        entry.distanceBand === "in-range"
+          ? focused
+            ? 0.98
+            : 0.78
+          : focused
+            ? 0.55
+            : 0.25;
+      marker.mesh.setEnabled(true);
+      this.visibleTargetMarkerIds.add(definition.id);
+      this.targetMarkerDistanceBands.set(
+        definition.id,
+        entry.distanceBand,
+      );
+    }
+  }
+
+  private updateLabels(): void {
+    const focusTargetId = this.focusTargetId();
+    if (
+      !ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED ||
+      focusTargetId === null
+    ) {
+      this.targetLabels.forEach((label) => label.setEnabled(false));
+      return;
+    }
+    const camera = this.activeCamera();
+    const viewportHeight = Math.max(
+      1,
+      this.canvas.getBoundingClientRect().height,
+    );
+    const cameraUp = camera.getDirection(Vector3.Up()).normalize();
+
+    for (const definition of TARGETS) {
+      const label = this.targetLabels.get(definition.id);
+      if (!label) continue;
+      const body = this.bodyByIdOrNull(definition.id);
+      if (body === null || definition.id !== focusTargetId) {
+        label.setEnabled(false);
+        continue;
+      }
+      const projection = this.projectToScreen(body.position);
+      if (!projection.visible || projection.occluded) {
+        label.setEnabled(false);
+        continue;
+      }
+      const bodyPosition = toBabylon(body.position);
+      const labelWorldHeight = computePrototypeLabelWorldHeight({
+        distanceFromCamera: Vector3.Distance(
+          camera.position,
+          bodyPosition,
+        ),
+        verticalFovRadians: camera.fov,
+        viewportHeightPixels: viewportHeight,
+        targetPixelHeight:
+          ORBIT_TARGET_PROTOTYPE_LABEL_LAYOUT.apparentHeightPixels,
+      });
+      const visualDiameter =
+        targetDimensions(definition).visualDiameter;
+      label.scaling.setAll(labelWorldHeight);
+      label.position.copyFrom(
+        bodyPosition.add(
+          cameraUp.scale(
+            visualDiameter * 0.62 + labelWorldHeight * 0.75,
+          ),
+        ),
+      );
+      label.setEnabled(true);
+    }
+  }
+
+  private updateMissileVisuals(): void {
+    const threatVisualsEnabled = this.phase === "running";
+    const warning = threatVisualsEnabled
+      ? this.missileState.warning
+      : null;
+    if (warning) {
+      this.missileWarningLine = MeshBuilder.CreateLines(
+        "orbit-3d-missile-warning-line",
+        {
+          points: [
+            toBabylon(warning.launchPosition),
+            toBabylon(warning.predictedInterceptPosition),
+          ],
+          instance: this.missileWarningLine,
+        },
+        this.scene,
+      );
+      this.missileWarningLine.setEnabled(true);
+      this.missileWarningMarker.position.copyFrom(
+        toBabylon(warning.predictedInterceptPosition),
+      );
+      this.missileLaunchMarker.position.copyFrom(
+        toBabylon(warning.launchPosition),
+      );
+      const warningPulse =
+        1 + Math.sin(this.visualElapsedS * 12) * 0.18;
+      this.missileWarningMarker.scaling.setAll(warningPulse);
+      this.missileLaunchMarker.scaling.setAll(
+        1 + Math.sin(this.visualElapsedS * 16) * 0.12,
+      );
+      this.missileWarningMarker.setEnabled(true);
+      this.missileLaunchMarker.setEnabled(true);
+    } else {
+      this.missileWarningLine.setEnabled(false);
+      this.missileWarningMarker.setEnabled(false);
+      this.missileLaunchMarker.setEnabled(false);
+    }
+
+    const missile = threatVisualsEnabled
+      ? this.missileState.missile
+      : null;
+    if (missile) {
+      this.missileVisual.position.copyFrom(
+        toBabylon(missile.position),
+      );
+      const forward = toBabylon(missile.velocity).normalize();
+      const outward = toBabylon(missile.position).normalize();
+      let right = Vector3.Cross(outward, forward);
+      if (right.lengthSquared() < 1e-6) right = Vector3.Right();
+      right.normalize();
+      const up = Vector3.Cross(forward, right).normalize();
+      this.missileVisual.rotationQuaternion =
+        Quaternion.FromLookDirectionLH(forward, up);
+      this.missileVisual.setEnabled(true);
+
+      if (!this.paused && this.screenshotLayer.hidden) {
+        this.missileTrail.shift();
+        this.missileTrail.push(toBabylon(missile.position));
+      }
+      this.missileTrailLine = MeshBuilder.CreateLines(
+        "orbit-3d-missile-trail",
+        { points: this.missileTrail, instance: this.missileTrailLine },
+        this.scene,
+      );
+      this.missileTrailLine.setEnabled(true);
+    } else {
+      this.missileVisual.setEnabled(false);
+      this.missileTrailLine.setEnabled(false);
+    }
+
+    const detonation = threatVisualsEnabled
+      ? this.missileState.detonation
+      : null;
+    if (detonation) {
+      const progress =
+        1 -
+        clamp01(
+          detonation.remainingSeconds /
+            DEFAULT_ORBIT_MISSILE_TUNING.detonationSeconds,
+        );
+      this.missileDetonation.position.copyFrom(
+        toBabylon(detonation.position),
+      );
+      this.missileDetonation.scaling.setAll(0.7 + progress * 3.2);
+      this.missileDetonationMaterial.alpha = (1 - progress) * 0.9;
+      this.missileDetonation.setEnabled(true);
+    } else {
+      this.missileDetonation.setEnabled(false);
+    }
+  }
+
+  private updateSelection(preferProjected = false): void {
+    const candidates = this.targetReadabilityCandidates();
+    let exactPickedId: string | null = null;
+    if (!preferProjected) {
+      const pick = this.scene.pick(
+        this.pointerCanvas.x,
+        this.pointerCanvas.y,
+        (mesh) => {
+          const targetId = mesh.metadata?.hookTargetId;
+          return (
+            typeof targetId === "string" &&
+            this.bodyByIdOrNull(targetId) !== null
+          );
+        },
+        false,
+        this.activeCamera(),
+      );
+      const pickedId =
+        pick?.hit &&
+        typeof pick.pickedMesh?.metadata?.hookTargetId === "string"
+          ? (pick.pickedMesh.metadata.hookTargetId as string)
+          : null;
+      const pickedCandidate = pickedId
+        ? candidates.find(({ id }) => id === pickedId)
+        : undefined;
+      if (
+        pickedCandidate?.active === true &&
+        pickedCandidate.visible &&
+        !pickedCandidate.occluded &&
+        classifyOrbitTargetDistance(
+          pickedCandidate.worldDistance,
+          HOOK_RANGE,
+          DEFAULT_ORBIT_TARGET_READABILITY_CONFIG.nearOutMargin,
+        ) !== "far"
+      ) {
+        exactPickedId = pickedCandidate.id;
+      }
+    }
+
+    const projectedSelection = selectOrbitTouchTarget(
+      candidates,
+      this.pointerCanvas,
+      {
+        hookRange: HOOK_RANGE,
+        focusedTargetId: this.selectedTarget,
+      },
+    );
+    this.selectedTarget =
+      exactPickedId ?? projectedSelection?.id ?? null;
+    this.updateReticleState();
+  }
+
+  private updateReticleState(): void {
+    this.reticle.style.left = `${this.pointerCanvas.x.toFixed(1)}px`;
+    this.reticle.style.top = `${this.pointerCanvas.y.toFixed(1)}px`;
+    const selectedBody = this.selectedTarget
+      ? this.bodyByIdOrNull(this.selectedTarget)
+      : null;
+    const selectedDistance =
+      selectedBody === null
+        ? null
+        : magnitudeVector3(
+            subtractVector3(
+              selectedBody.position,
+              this.playerBody().position,
+            ),
+          );
+    const selectedBand =
+      selectedDistance === null
+        ? null
+        : classifyOrbitTargetDistance(
+            selectedDistance,
+            HOOK_RANGE,
+            DEFAULT_ORBIT_TARGET_READABILITY_CONFIG.nearOutMargin,
+          );
+    if (this.selectedTarget !== null && selectedBody === null) {
+      this.selectedTarget = null;
+    }
+    this.reticle.classList.toggle(
+      "is-lock",
+      this.selectedTarget !== null,
+    );
+    const selectedDefinition = this.selectedTarget
+      ? TARGET_BY_ID.get(this.selectedTarget)
+      : undefined;
+    this.reticle.classList.toggle(
+      "is-danger",
+      selectedDefinition?.interaction === "anchor",
+    );
+    this.reticle.classList.toggle(
+      "is-out-of-range",
+      selectedBand !== null && selectedBand !== "in-range",
+    );
+    const reticleLabel = this.reticle.querySelector("span");
+    if (reticleLabel) {
+      const roundedDistance =
+        selectedDistance === null ? null : Math.round(selectedDistance);
+      const roleText =
+        selectedDefinition?.interaction === "anchor"
+          ? "금지 앵커"
+          : selectedDefinition
+            ? "먹이"
+            : null;
+      reticleLabel.textContent =
+        roleText !== null && roundedDistance !== null
+          ? `${roleText} · ${roundedDistance} / ${HOOK_RANGE} GU${
+              selectedBand === "in-range" ? "" : " · 사거리 밖"
+            }`
+          : "3D LOCK";
+    }
+  }
+
+  private updateAimVisual(): void {
+    const activeTargetId = this.focusTargetId();
+    if (activeTargetId) {
+      const target = this.bodyByIdOrNull(activeTargetId);
+      if (target === null) {
+        this.selectionMarker.setEnabled(false);
+        this.aimLine.setEnabled(false);
+        return;
+      }
+      const definition = TARGET_BY_ID.get(activeTargetId);
+      this.selectionMarker.position.copyFrom(toBabylon(target.position));
+      const pulse = 1 + Math.sin(this.visualElapsedS * 6) * 0.08;
+      const camera = this.activeCamera();
+      const viewportHeight = Math.max(
+        1,
+        this.canvas.getBoundingClientRect().height,
+      );
+      const minimumScreenDiameter = computePrototypeLabelWorldHeight({
+        distanceFromCamera: Vector3.Distance(
+          camera.position,
+          toBabylon(target.position),
+        ),
+        verticalFovRadians: camera.fov,
+        viewportHeightPixels: viewportHeight,
+        targetPixelHeight: TARGET_SELECTION_PIXEL_DIAMETER,
+        minimumWorldHeight: 1,
+        maximumWorldHeight: 22,
+      });
+      const bodyEnvelope = definition
+        ? targetDimensions(definition).visualDiameter * 1.4
+        : 8;
+      this.selectionMarker.scaling.setAll(
+        pulse * Math.max(minimumScreenDiameter, bodyEnvelope),
+      );
+      if (definition) {
+        const roleColor = color(TARGET_ROLE_COLORS[definition.interaction]);
+        const material = this.selectionMarker
+          .material as StandardMaterial | null;
+        material?.diffuseColor.copyFrom(roleColor);
+        material?.emissiveColor.copyFrom(roleColor);
+      }
+      this.selectionMarker.setEnabled(true);
+    } else {
+      this.selectionMarker.setEnabled(false);
+    }
+
+    if (this.grappleState === "idle" && this.selectedTarget) {
+      const player = toBabylon(this.playerBody().position);
+      const selectedBody = this.bodyByIdOrNull(this.selectedTarget);
+      if (selectedBody === null) {
+        this.selectedTarget = null;
+        this.aimLine.setEnabled(false);
+        return;
+      }
+      const target = toBabylon(selectedBody.position);
+      const definition = TARGET_BY_ID.get(this.selectedTarget);
+      const distance = Vector3.Distance(player, target);
+      const inRange = distance <= HOOK_RANGE;
+      this.aimLine = MeshBuilder.CreateLines(
+        "orbit-3d-aim-line",
+        { points: [player, target], instance: this.aimLine },
+        this.scene,
+      );
+      this.aimLine.color = color(
+        definition
+          ? TARGET_ROLE_COLORS[definition.interaction]
+          : "#6de8ff",
+      );
+      this.aimLine.alpha = inRange ? 0.48 : 0.2;
+      this.aimLine.setEnabled(true);
+    } else {
+      this.aimLine.setEnabled(false);
+    }
+  }
+
+  private updateRopeVisual(): void {
+    if (this.grappleState === "idle") {
+      this.ropeTube.setEnabled(false);
+      this.hookHead.setEnabled(false);
+      return;
+    }
+    const player = this.playerBody();
+    let end: PhysicsVector3;
+    if (this.grappleState === "flying") {
+      const progress = clamp01(
+        this.hookFlightElapsedS /
+          Math.max(0.001, this.hookFlightDurationS),
+      );
+      end = lerpPhysicsVector(
+        this.hookFlightStart,
+        this.hookFlightEnd,
+        progress,
+      );
+    } else {
+      const targetId = this.simulation.hook?.bodyBId;
+      const target = targetId
+        ? this.bodyByIdOrNull(targetId)
+        : null;
+      end = target?.position ?? player.position;
+    }
+
+    this.ropeTube = MeshBuilder.CreateTube(
+      "orbit-3d-hook-rope",
+      {
+        path: [toBabylon(player.position), toBabylon(end)],
+        radius: 0.18,
+        tessellation: 6,
+        instance: this.ropeTube,
+      },
+      this.scene,
+    );
+    const ratio = clamp01(this.currentTension / DISPLAY_TENSION_MAX);
+    const ropeColor =
+      ratio < 0.55
+        ? Color3.Lerp(color("#68e6ff"), color("#ffd166"), ratio / 0.55)
+        : Color3.Lerp(
+            color("#ffd166"),
+            color("#ff645e"),
+            (ratio - 0.55) / 0.45,
+          );
+    const material = this.ropeTube.material as StandardMaterial;
+    material.diffuseColor.copyFrom(ropeColor);
+    material.emissiveColor.copyFrom(ropeColor);
+    this.ropeTube.setEnabled(true);
+    this.hookHead.position.copyFrom(toBabylon(end));
+    this.hookHead.setEnabled(true);
+  }
+
+  private updateTrajectoryVisual(): void {
+    const points = this.releaseTrajectory().map((sample) =>
+      toBabylon(sample.position),
+    );
+    this.trajectoryLine = MeshBuilder.CreateLines(
+      "orbit-3d-release-trajectory",
+      { points, instance: this.trajectoryLine },
+      this.scene,
+    );
+  }
+
+  private updateTrailVisual(deltaS: number): void {
+    if (this.phase !== "running" || this.paused) return;
+    this.trailSampleAccumulatorS += deltaS;
+    if (this.trailSampleAccumulatorS < 0.075) return;
+    this.trailSampleAccumulatorS %= 0.075;
+    this.trail.shift();
+    this.trail.push(toBabylon(this.playerBody().position));
+    this.trailLine = MeshBuilder.CreateLines(
+      "orbit-3d-player-trail",
+      { points: this.trail, instance: this.trailLine },
+      this.scene,
+    );
+  }
+
+  private syncTimeLimitButton(): void {
+    const unlimited = !this.timeLimitEnabled;
+    this.timeLimitButton.textContent = unlimited
+      ? "DEBUG · 시간 제한 OFF · ∞"
+      : "DEBUG · 시간 제한 ON · 5:00";
+    this.timeLimitButton.classList.toggle("is-unlimited", unlimited);
+    this.timeLimitButton.setAttribute(
+      "aria-pressed",
+      String(unlimited),
+    );
+    this.timeLimitButton.setAttribute(
+      "aria-label",
+      unlimited
+        ? "디버그 시간 제한 없음. 누르면 5분 제한 켜기"
+        : "5분 시간 제한 켜짐. 누르면 디버그 시간 제한 없애기",
+    );
+  }
+
+  private toggleTimeLimit(): void {
+    this.timeLimitEnabled = !this.timeLimitEnabled;
+    this.syncTimeLimitButton();
+    this.lastTransition = this.timeLimitEnabled
+      ? "time-limit:on"
+      : "time-limit:off";
+    this.services.toast(
+      this.timeLimitEnabled
+        ? "플레이 시간 제한: 5분"
+        : "디버그 시간 제한 없음: 타이머로 종료되지 않습니다.",
+      2400,
+    );
+    this.updateHud(true);
+  }
+
+  private updateHud(force = false): void {
+    const elapsed = this.simulation.elapsedSeconds;
+    const remainingTime = this.remainingTimeSeconds();
+    const targetId =
+      this.simulation.hook?.bodyBId ??
+      this.pendingTargetId ??
+      this.selectedTarget;
+    const key =
+      `${this.phase}:${this.paused}:${this.grappleState}:${targetId ?? "none"}:` +
+      `${this.resources}:${this.durability.current}:${this.flowMultiplier.toFixed(1)}:` +
+      `${this.missileState.phase}:${this.timeLimitEnabled}:${this.lastTransition}`;
+    if (
+      !force &&
+      key === this.lastHudKey &&
+      elapsed - this.lastHudUpdateS < 0.08
+    ) {
+      return;
+    }
+    this.lastHudKey = key;
+    this.lastHudUpdateS = elapsed;
+
+    const player = this.playerBody();
+    const radius = magnitudeVector3(player.position);
+    const speed = magnitudeVector3(player.velocity);
+    const progress =
+      this.lapProgress.furthestForwardAngleRadians / TAU;
+    const warningRemainingS = this.missileState.warning
+      ? Math.max(
+          0,
+          this.missileState.warning.launchAtSeconds -
+            this.missileState.elapsedSeconds,
+        )
+      : null;
+    const missileDistance = this.missileState.missile
+      ? magnitudeVector3(
+          subtractVector3(
+            this.missileState.missile.position,
+            player.position,
+          ),
+        )
+      : null;
+    const defenseReadout =
+      warningRemainingS !== null
+        ? `LOCK ${warningRemainingS.toFixed(1)}s`
+        : missileDistance !== null
+          ? `INBOUND ${missileDistance.toFixed(0)}`
+          : `SCAN ${Math.max(0, this.missileState.nextLaunchAtSeconds - this.missileState.elapsedSeconds - DEFAULT_ORBIT_MISSILE_TUNING.warningSeconds).toFixed(1)}s`;
+    const extractionReadout =
+      this.resources >= this.collectionGoal
+        ? Math.max(
+            0,
+            this.extractionUnlockSeconds -
+              this.simulation.elapsedSeconds,
+          ).toFixed(1)
+        : "LOCKED";
+    const timerReadout =
+      remainingTime === null ? "∞ · DEBUG" : `${remainingTime.toFixed(1)}s`;
+    this.hudTelemetry.innerHTML = `
+      <div><span>${this.stageProfile.displayName}</span><b>${timerReadout}</b></div>
+      <div><span>SCRAP</span><b>${this.resources} / ${this.collectionGoal}</b></div>
+      <div><span>EXTRACT</span><b>${extractionReadout}${extractionReadout === "LOCKED" ? "" : "s"}</b></div>
+      <div><span>HULL</span><b>${"◆".repeat(this.durability.current)}${"◇".repeat(this.durability.maximum - this.durability.current)}</b></div>
+      <div><span>DEFENSE</span><b>${defenseReadout}</b></div>
+      <div><span>FLOW</span><b>×${this.flowMultiplier.toFixed(1)}</b></div>
+      <div><span>SCORE</span><b>${this.score}</b></div>
+      <div><span>VIEW</span><b>${this.cameraMode}</b></div>
+      <div><span>ORBIT / R</span><b>${Math.max(0, progress).toFixed(2)} / ${radius.toFixed(0)}</b></div>
+      <div><span>SPEED</span><b>${speed.toFixed(1)} GU/s</b></div>
+    `;
+
+    const missileThreatActive =
+      this.phase === "running" &&
+      (warningRemainingS !== null || missileDistance !== null);
+    this.missileAlert.hidden = !missileThreatActive;
+    this.missileAlert.classList.toggle(
+      "is-inbound",
+      missileDistance !== null,
+    );
+    if (missileThreatActive) {
+      this.missileAlert.innerHTML = warningRemainingS !== null
+        ? `
+          <small>EARTH DEFENSE · TARGET LOCK</small>
+          <strong>MISSILE WARNING</strong>
+          <span>${warningRemainingS.toFixed(1)}s · 갈고리로 궤도를 변경</span>
+        `
+        : `
+          <small>EARTH DEFENSE · INBOUND</small>
+          <strong>MISSILE ${missileDistance?.toFixed(1)} GU</strong>
+          <span>유도 한계 밖으로 급선회</span>
+        `;
+    }
+
+    const target = targetId
+      ? TARGET_BY_ID.get(targetId)
+      : undefined;
+    const targetBody = targetId
+      ? this.bodyByIdOrNull(targetId)
+      : null;
+    const targetApproach =
+      target?.interaction === "anchor" && targetBody !== null
+        ? computeCollisionApproach(
+            player,
+            TUNING.objectScales.playerDrone.collisionRadius,
+            targetBody,
+            TUNING.objectScales[target.scaleId].collisionRadius,
+            CONTACT_TOLERANCE,
+          )
+        : null;
+    if (this.dangerState !== "safe") {
+      const warning =
+        this.dangerState === "inner-warning"
+          ? "재진입 위험"
+          : this.dangerState === "unbound"
+            ? "비결합 탈출 궤도"
+            : "외측 이탈 위험";
+      this.hudStatus.innerHTML = `
+        <strong>${warning} · ${this.dangerExposureS.toFixed(1)} / ${DANGER_GRACE_SECONDS.toFixed(1)}초</strong>
+        <span>다음 앵커를 걸어 예상 근지점·원지점을 안전 띠로 되돌리세요.</span>
+      `;
+    } else if (warningRemainingS !== null) {
+      this.hudStatus.innerHTML = `
+        <strong>⚠ 지구 방위군 조준 · 발사 ${warningRemainingS.toFixed(1)}초</strong>
+        <span>먹이 또는 앵커에 갈고리를 걸어 현재 진행선을 벗어나세요.</span>
+      `;
+    } else if (missileDistance !== null) {
+      this.hudStatus.innerHTML = `
+        <strong>⚠ 미사일 접근 · ${missileDistance.toFixed(1)} GU</strong>
+        <span>초기 유도 0.9초가 끝나기 전에 크게 궤도를 꺾으면 회피할 수 있습니다.</span>
+      `;
+    } else if (
+      this.resources >= this.collectionGoal &&
+      this.simulation.elapsedSeconds < this.extractionUnlockSeconds
+    ) {
+      this.hudStatus.innerHTML = `
+        <strong>자원 목표 확보 · 추출 동기화 ${(this.extractionUnlockSeconds - this.simulation.elapsedSeconds).toFixed(1)}초</strong>
+        <span>지구 방위 미사일을 피하면서 자원을 보존하세요.</span>
+      `;
+    } else if (this.phase === "ready") {
+      this.hudStatus.innerHTML = `
+        <strong>청록 먹이를 끝까지 당겨 자원 ${this.collectionGoal}개를 모으세요</strong>
+        <span>황색 작동 위성은 앵커일 뿐 먹을 수 없습니다. 충돌 전 E 또는 좌클릭 해제.</span>
+      `;
+    } else if (this.grappleState === "flying") {
+      this.hudStatus.innerHTML = `
+        <strong>갈고리 비행 · ${target?.label ?? "대상"} · ${target?.interaction === "anchor" ? "금지 앵커" : "먹이"}</strong>
+        <span>누르고 있으면 체결 후 세 축 방향으로 함께 가속합니다.</span>
+      `;
+    } else if (
+      this.grappleState === "latched" &&
+      target?.interaction === "anchor"
+    ) {
+      const eta = targetApproach?.timeToContactSeconds;
+      this.hudStatus.innerHTML = `
+        <strong>⚠ 금지 앵커 견인 · 충돌 ${eta == null ? "경로 불확실" : `${eta.toFixed(1)}초`} · 간격 ${Math.max(0, targetApproach?.surfaceGap ?? 0).toFixed(1)}</strong>
+        <span>방향 전환에 이용한 뒤 충돌 전에 좌클릭을 놓거나 E로 긴급 절단하세요.</span>
+      `;
+    } else if (this.grappleState === "latched") {
+      this.hudStatus.innerHTML = `
+        <strong>${target?.label ?? "먹이"} 흡입 · 장력 ${this.currentTension.toFixed(0)}</strong>
+        <span>계속 누르면 분쇄기 반경에서 운동량을 합쳐 흡수합니다.</span>
+      `;
+    } else {
+      this.hudStatus.innerHTML = `
+        <strong>3D RELEASE TRAJECTORY</strong>
+        <span>노란 선은 지금 놓았을 때 공간을 가르는 3초 궤적입니다.</span>
+      `;
+    }
+    this.hudStatus.insertAdjacentHTML(
+      "beforeend",
+      '<div class="orbit-hook-tension"><i></i></div>',
+    );
+    const activeFill =
+      this.hudStatus.querySelector<HTMLElement>(".orbit-hook-tension > i") ??
+      this.tensionFill;
+    activeFill.style.width = `${(
+      clamp01(this.currentTension / DISPLAY_TENSION_MAX) * 100
+    ).toFixed(1)}%`;
+  }
+
+  private applyScreenshotCameraPose(): void {
+    if (this.cameraMode === "TACTICAL") return;
+
+    const player = this.playerBody();
+    this.cameraFrame = computeOrbitCameraFrame(
+      player.position,
+      player.velocity,
+      { previousFrame: this.cameraFrame },
+    );
+    const speedRatio =
+      magnitudeVector3(player.velocity) / TUNING.orbit.circularSpeed;
+    const speedFovOffsetDegrees = clamp((speedRatio - 1) * 12, 0, 6);
+    this.cameraPose = computeOrbitCameraPose({
+      mode: this.cameraMode,
+      playerPosition: player.position,
+      frame: this.cameraFrame,
+      freeLook: this.freeLook,
+      ...chaseBaseLook(this.cameraMode),
+      speedFovOffsetDegrees,
+    });
+    this.applyFollowCameraPose(this.cameraPose);
+    this.scene.activeCamera = this.followCamera;
+    this.setTacticalVisuals(false);
+  }
+
+  private screenshotSaveCopy(method: ScreenshotSaveMethod): {
+    readonly button: string;
+    readonly copy: string;
+  } {
+    if (method === "file-picker") {
+      return {
+        button: "저장 위치 선택",
+        copy:
+          "버튼을 누르면 Windows·macOS의 파일 저장 창이 열립니다. 위치를 고른 뒤에만 PNG가 저장됩니다.",
+      };
+    }
+    if (method === "web-share") {
+      return {
+        button: "저장·공유 위치 선택",
+        copy:
+          "버튼을 누르면 모바일 장비의 기본 저장·공유 시트가 열립니다. 사진 또는 파일 저장 위치를 선택하세요.",
+      };
+    }
+    return {
+      button: "PNG 새 탭으로 열기",
+      copy:
+        "이 브라우저는 저장 위치 선택 API를 지원하지 않습니다. PNG를 새 탭으로 연 뒤 브라우저의 ‘다른 이름으로 저장’을 사용하세요.",
+    };
+  }
+
+  private captureWebGpuFrameAsPng(
+    width: number,
+    height: number,
+  ): Promise<Blob> {
+    return new Promise((resolve, reject) => {
+      this.scene.onAfterRenderObservable.addOnce(() => {
+        void this.scene
+          .getEngine()
+          .readPixels(0, 0, width, height, true, true)
+          .then((pixels) => {
+            const expectedLength = width * height * 4;
+            if (pixels.byteLength < expectedLength) {
+              throw new Error("WebGPU screenshot returned incomplete pixels");
+            }
+            const source = new Uint8Array(
+              pixels.buffer,
+              pixels.byteOffset,
+              expectedLength,
+            );
+            const bytes = new Uint8ClampedArray(expectedLength);
+            const sourceIsBgra =
+              navigator.gpu?.getPreferredCanvasFormat() ===
+              "bgra8unorm";
+            if (sourceIsBgra) {
+              for (let index = 0; index < expectedLength; index += 4) {
+                bytes[index] = source[index + 2] ?? 0;
+                bytes[index + 1] = source[index + 1] ?? 0;
+                bytes[index + 2] = source[index] ?? 0;
+                bytes[index + 3] = source[index + 3] ?? 255;
+              }
+            } else {
+              bytes.set(source);
+            }
+            const screenshotCanvas = document.createElement("canvas");
+            screenshotCanvas.width = width;
+            screenshotCanvas.height = height;
+            const context = screenshotCanvas.getContext("2d");
+            if (context === null) {
+              throw new Error("PNG canvas context is unavailable");
+            }
+            context.putImageData(
+              new ImageData(bytes, width, height),
+              0,
+              0,
+            );
+            screenshotCanvas.toBlob((blob) => {
+              if (blob === null) {
+                reject(new Error("WebGPU screenshot PNG encoding failed"));
+                return;
+              }
+              resolve(blob);
+            }, "image/png");
+          })
+          .catch(reject);
+      });
+    });
+  }
+
+  private async captureScreenshot(): Promise<void> {
+    if (
+      this.screenshotState === "capturing" ||
+      this.screenshotState === "saving"
+    ) {
+      return;
+    }
+
+    this.screenshotState = "capturing";
+    this.screenshotMessage = "현재 유지된 카메라 구도로 PNG를 만드는 중";
+    this.screenshotButton.disabled = true;
+    this.screenshotButton.textContent = "T · 📷 촬영 중…";
+    this.applyScreenshotCameraPose();
+    this.lastTransition = "screenshot-capturing";
+
+    try {
+      const engine = this.scene.getEngine();
+      const screenshotSize = {
+        width: engine.getRenderWidth(),
+        height: engine.getRenderHeight(),
+      };
+      const activeCamera = this.activeCamera();
+      const blob =
+        this.services.runtime.renderer === "webgpu"
+          ? await this.captureWebGpuFrameAsPng(
+              screenshotSize.width,
+              screenshotSize.height,
+            )
+          : dataUrlToBlob(
+              await CreateScreenshotAsync(
+                engine,
+                activeCamera,
+                screenshotSize,
+                "image/png",
+                1,
+                true,
+                true,
+                false,
+              ),
+            );
+      const fileName = createScreenshotFilename();
+      const file = new File([blob], fileName, { type: "image/png" });
+      const method = getPreferredScreenshotSaveMethod(file);
+
+      if (this.screenshotPreviewUrl !== null) {
+        URL.revokeObjectURL(this.screenshotPreviewUrl);
+      }
+      this.screenshotBlob = blob;
+      this.screenshotFileName = fileName;
+      this.screenshotSaveMethod = method;
+      this.screenshotPreviewUrl = URL.createObjectURL(blob);
+      this.screenshotPreview.src = this.screenshotPreviewUrl;
+      const saveCopy = this.screenshotSaveCopy(method);
+      this.screenshotCopy.textContent = saveCopy.copy;
+      this.screenshotSave.textContent = saveCopy.button;
+      this.screenshotSave.disabled = false;
+      this.screenshotCancel.disabled = false;
+      this.screenshotLayer.hidden = false;
+      this.screenshotState = "preview";
+      this.screenshotMessage = saveCopy.copy;
+      this.lastTransition = `screenshot-preview:${method}`;
+      this.screenshotSave.focus({ preventScroll: true });
+    } catch (error) {
+      this.screenshotState = "error";
+      this.screenshotMessage =
+        error instanceof Error ? error.message : "PNG 촬영 실패";
+      this.lastTransition = "screenshot-capture-error";
+      this.services.toast(
+        "스크린샷을 만들지 못했습니다. 잠시 후 다시 시도해 주세요.",
+        3200,
+      );
+    } finally {
+      this.screenshotButton.disabled = false;
+      this.screenshotButton.textContent = "T · 📷 스크린샷";
+    }
+  }
+
+  private async savePreparedScreenshot(): Promise<void> {
+    if (
+      this.screenshotBlob === null ||
+      this.screenshotFileName === null ||
+      this.screenshotState === "saving"
+    ) {
+      return;
+    }
+
+    this.screenshotState = "saving";
+    this.screenshotMessage = "기기의 저장 위치 선택 창을 여는 중";
+    this.screenshotSave.disabled = true;
+    this.screenshotCancel.disabled = true;
+    this.lastTransition = "screenshot-saving";
+
+    try {
+      const result = await saveScreenshotBlob(
+        this.screenshotBlob,
+        undefined,
+        this.screenshotFileName,
+      );
+      this.screenshotSaveMethod = result.method;
+      if (result.status === "cancelled") {
+        this.screenshotState = "preview";
+        this.screenshotMessage =
+          "저장이 취소되었습니다. 미리보기는 그대로 유지됩니다.";
+        this.screenshotCopy.textContent = this.screenshotMessage;
+        this.lastTransition = `screenshot-cancelled:${result.method}`;
+        return;
+      }
+
+      if (result.status === "opened") {
+        window.setTimeout(() => {
+          URL.revokeObjectURL(result.objectUrl);
+        }, 60_000);
+      }
+      this.screenshotState = "saved";
+      this.screenshotMessage =
+        result.status === "shared"
+          ? "모바일 저장·공유 시트로 PNG를 전달했습니다."
+          : result.status === "opened"
+            ? "PNG를 새 탭으로 열었습니다."
+            : "선택한 위치에 PNG를 저장했습니다.";
+      this.lastTransition = `screenshot-${result.status}:${result.method}`;
+      this.services.toast(this.screenshotMessage, 3000);
+      this.closeScreenshotPreview("saved");
+    } catch (error) {
+      this.screenshotState = "error";
+      this.screenshotMessage =
+        error instanceof Error ? error.message : "PNG 저장 실패";
+      this.screenshotCopy.textContent =
+        "저장 창을 열지 못했습니다. 다시 시도하거나 취소해 주세요.";
+      this.lastTransition = "screenshot-save-error";
+      this.services.toast("스크린샷 저장 창을 열지 못했습니다.", 3000);
+    } finally {
+      if (!this.screenshotLayer.hidden) {
+        this.screenshotSave.disabled = false;
+        this.screenshotCancel.disabled = false;
+      }
+    }
+  }
+
+  private closeScreenshotPreview(nextState: ScreenshotUiState): void {
+    this.screenshotLayer.hidden = true;
+    this.screenshotPreview.removeAttribute("src");
+    if (this.screenshotPreviewUrl !== null) {
+      URL.revokeObjectURL(this.screenshotPreviewUrl);
+      this.screenshotPreviewUrl = null;
+    }
+    this.screenshotBlob = null;
+    this.screenshotState = nextState;
+    if (nextState === "idle") {
+      this.screenshotFileName = null;
+      this.screenshotSaveMethod = null;
+      this.screenshotMessage = "";
+      this.lastTransition = "screenshot-preview-closed";
+    }
+  }
+
+  private buildUi(): {
+    telemetry: HTMLElement;
+    status: HTMLElement;
+    tension: HTMLElement;
+    tutorial: HTMLElement;
+    reticle: HTMLElement;
+    modalLayer: HTMLElement;
+    modalTitle: HTMLElement;
+    modalCopy: HTMLElement;
+    modalPrimary: HTMLButtonElement;
+    screenshotButton: HTMLButtonElement;
+    timeLimitButton: HTMLButtonElement;
+    screenshotLayer: HTMLElement;
+    screenshotPreview: HTMLImageElement;
+    screenshotCopy: HTMLElement;
+    screenshotSave: HTMLButtonElement;
+    screenshotCancel: HTMLButtonElement;
+    missileAlert: HTMLElement;
+  } {
+    const layer = document.createElement("div");
+    layer.className = "hud orbit-hook-hud orbit-hook-3d-hud";
+    layer.innerHTML = `
+      <div class="orbit-hook-brand">
+        <span>P1 · ORBITAL INGESTION 3D</span>
+        <strong>ORBIT EATER</strong>
+        <small>COLLECT · SLINGSHOT · SURVIVE</small>
+      </div>
+      <div class="orbit-hook-actions">
+        <button class="hud-button" data-view>V · 시점 전환</button>
+        <button class="hud-button" data-camera>C · 기본 시점</button>
+        <button class="hud-button" data-restart>R · 재시작</button>
+        <button class="hud-button" data-2d>2D 모드</button>
+        <button class="hud-button" data-menu>메뉴</button>
+      </div>
+      <div class="orbit-hook-debug-tools">
+        <button
+          class="hud-button orbit-hook-screenshot-trigger"
+          data-screenshot
+          aria-label="현재 게임 화면 촬영"
+        >T · 📷 스크린샷</button>
+        <button
+          class="hud-button orbit-hook-time-limit-toggle"
+          data-time-limit
+          aria-pressed="false"
+          aria-label="5분 시간 제한 켜짐. 누르면 디버그 시간 제한 없애기"
+        >DEBUG · 시간 제한 ON · 5:00</button>
+      </div>
+      <section class="orbit-hook-telemetry" data-telemetry></section>
+      <div class="orbit-hook-missile-alert" data-missile-alert hidden>
+        <small>EARTH DEFENSE</small>
+        <strong>MISSILE LOCK</strong>
+        <span>1.2s</span>
+      </div>
+      <section class="orbit-hook-legend">
+        <span><i class="orbit-hook-dot is-food"></i>청록 원 · 먹이 · 끝까지 감기</span>
+        <span><i class="orbit-hook-dot is-anchor"></i>황색 마름모 · 금지 앵커</span>
+        <span><i class="orbit-hook-dot is-near"></i>흐린 테두리 · 곧 사거리 진입</span>
+      </section>
+      <div class="orbit-hook-tutorial" data-tutorial>
+        <strong>청록 먹이를 당겨 분쇄기로 흡수하세요</strong>
+        <span>황색 위성은 방향 전환용 앵커 · 충돌 전에 놓기 · E 긴급 절단</span>
+      </div>
+      <div class="orbit-hook-reticle" data-reticle aria-hidden="true">
+        <i></i><span>3D LOCK</span>
+      </div>
+      <section class="orbit-hook-status" data-status>
+        <strong>자원 목표를 채우고 궤도에서 생존하세요</strong>
+        <span>먹이는 끝까지 견인, 금지 앵커는 충돌 전에 해제합니다.</span>
+        <div class="orbit-hook-tension"><i data-tension></i></div>
+      </section>
+      <div
+        class="orbit-hook-screenshot-dialog"
+        data-screenshot-dialog
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="orbit-screenshot-title"
+        hidden
+      >
+        <div class="modal orbit-hook-screenshot-modal">
+          <p class="eyebrow">PHOTO MODE · PNG</p>
+          <h1 id="orbit-screenshot-title">스크린샷 미리보기</h1>
+          <img
+            data-screenshot-preview
+            alt="현재 카메라로 촬영된 Trashtronaut 게임 화면"
+          />
+          <p data-screenshot-copy>
+            저장 위치 선택을 누르면 이 기기의 기본 저장 창이 열립니다.
+          </p>
+          <div class="modal-actions">
+            <button class="primary-button" data-screenshot-save>
+              저장 위치 선택
+            </button>
+            <button class="secondary-button" data-screenshot-cancel>
+              취소
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="orbit-hook-pause" data-modal hidden>
+        <div class="modal">
+          <p class="eyebrow">ORBIT HOOK · 3D</p>
+          <h1 data-modal-title>일시정지</h1>
+          <p data-modal-copy>세 축의 공전 계산을 멈췄습니다.</p>
+          <div class="modal-actions">
+            <button class="primary-button" data-modal-primary>계속</button>
+            <button class="secondary-button" data-modal-menu>메뉴로</button>
+          </div>
+        </div>
+      </div>
+    `;
+    this.services.uiRoot.append(layer);
+
+    const telemetry = layer.querySelector<HTMLElement>("[data-telemetry]");
+    const status = layer.querySelector<HTMLElement>("[data-status]");
+    const tension = layer.querySelector<HTMLElement>("[data-tension]");
+    const tutorial = layer.querySelector<HTMLElement>("[data-tutorial]");
+    const reticle = layer.querySelector<HTMLElement>("[data-reticle]");
+    const modalLayer = layer.querySelector<HTMLElement>("[data-modal]");
+    const modalTitle =
+      layer.querySelector<HTMLElement>("[data-modal-title]");
+    const modalCopy =
+      layer.querySelector<HTMLElement>("[data-modal-copy]");
+    const modalPrimary =
+      layer.querySelector<HTMLButtonElement>("[data-modal-primary]");
+    const modalMenu =
+      layer.querySelector<HTMLButtonElement>("[data-modal-menu]");
+    const restart = layer.querySelector<HTMLButtonElement>("[data-restart]");
+    const resetCamera =
+      layer.querySelector<HTMLButtonElement>("[data-camera]");
+    const cycleView =
+      layer.querySelector<HTMLButtonElement>("[data-view]");
+    const mode2d = layer.querySelector<HTMLButtonElement>("[data-2d]");
+    const menu = layer.querySelector<HTMLButtonElement>("[data-menu]");
+    const screenshotButton =
+      layer.querySelector<HTMLButtonElement>("[data-screenshot]");
+    const timeLimitButton =
+      layer.querySelector<HTMLButtonElement>("[data-time-limit]");
+    const screenshotLayer =
+      layer.querySelector<HTMLElement>("[data-screenshot-dialog]");
+    const screenshotPreview =
+      layer.querySelector<HTMLImageElement>("[data-screenshot-preview]");
+    const screenshotCopy =
+      layer.querySelector<HTMLElement>("[data-screenshot-copy]");
+    const screenshotSave =
+      layer.querySelector<HTMLButtonElement>("[data-screenshot-save]");
+    const screenshotCancel =
+      layer.querySelector<HTMLButtonElement>("[data-screenshot-cancel]");
+    const missileAlert =
+      layer.querySelector<HTMLElement>("[data-missile-alert]");
+
+    if (
+      !telemetry ||
+      !status ||
+      !tension ||
+      !tutorial ||
+      !reticle ||
+      !modalLayer ||
+      !modalTitle ||
+      !modalCopy ||
+      !modalPrimary ||
+      !modalMenu ||
+      !restart ||
+      !resetCamera ||
+      !cycleView ||
+      !mode2d ||
+      !menu ||
+      !screenshotButton ||
+      !timeLimitButton ||
+      !screenshotLayer ||
+      !screenshotPreview ||
+      !screenshotCopy ||
+      !screenshotSave ||
+      !screenshotCancel ||
+      !missileAlert
+    ) {
+      throw new Error("Orbit Hook 3D HUD was not created");
+    }
+
+    const restartRun = (): void => this.reset();
+    const restoreCamera = (): void => this.resetCamera();
+    const cycleCamera = (): void => this.cycleCameraMode();
+    const toggleTimeLimit = (): void => this.toggleTimeLimit();
+    const captureScreenshot = (): void => {
+      void this.captureScreenshot();
+    };
+    const saveScreenshot = (): void => {
+      void this.savePreparedScreenshot();
+    };
+    const cancelScreenshot = (): void => {
+      this.closeScreenshotPreview("idle");
+    };
+    const go2d = (): void => void this.services.navigate("orbit-2d");
+    const goMenu = (): void => void this.services.navigate("menu");
+    const primaryAction = (): void => {
+      if (this.paused) {
+        this.togglePause();
+      } else {
+        this.reset();
+      }
+    };
+    restart.addEventListener("click", restartRun);
+    resetCamera.addEventListener("click", restoreCamera);
+    cycleView.addEventListener("click", cycleCamera);
+    screenshotButton.addEventListener("click", captureScreenshot);
+    timeLimitButton.addEventListener("click", toggleTimeLimit);
+    screenshotSave.addEventListener("click", saveScreenshot);
+    screenshotCancel.addEventListener("click", cancelScreenshot);
+    mode2d.addEventListener("click", go2d);
+    menu.addEventListener("click", goMenu);
+    modalMenu.addEventListener("click", goMenu);
+    modalPrimary.addEventListener("click", primaryAction);
+    this.disposers.push(
+      () => restart.removeEventListener("click", restartRun),
+      () => resetCamera.removeEventListener("click", restoreCamera),
+      () => cycleView.removeEventListener("click", cycleCamera),
+      () =>
+        screenshotButton.removeEventListener("click", captureScreenshot),
+      () =>
+        timeLimitButton.removeEventListener("click", toggleTimeLimit),
+      () => screenshotSave.removeEventListener("click", saveScreenshot),
+      () =>
+        screenshotCancel.removeEventListener("click", cancelScreenshot),
+      () => mode2d.removeEventListener("click", go2d),
+      () => menu.removeEventListener("click", goMenu),
+      () => modalMenu.removeEventListener("click", goMenu),
+      () => modalPrimary.removeEventListener("click", primaryAction),
+    );
+
+    return {
+      telemetry,
+      status,
+      tension,
+      tutorial,
+      reticle,
+      modalLayer,
+      modalTitle,
+      modalCopy,
+      modalPrimary,
+      screenshotButton,
+      timeLimitButton,
+      screenshotLayer,
+      screenshotPreview,
+      screenshotCopy,
+      screenshotSave,
+      screenshotCancel,
+      missileAlert,
+    };
+  }
+
+  private applyCameraZoomFactor(
+    factor: number,
+    source: Exclude<ZoomInputSource, "none">,
+  ): void {
+    if (this.cameraMode === "TACTICAL") {
+      this.tacticalCamera.radius = applyBoundedZoomFactor(
+        this.tacticalCamera.radius,
+        factor,
+        TACTICAL_ZOOM_RANGE,
+      );
+    } else {
+      const current = this.freeLook.zoomScale;
+      const next = applyBoundedZoomFactor(
+        current,
+        factor,
+        TUNING.camera.freeLook.zoomRatio,
+      );
+      this.freeLook = applyOrbitFreeLookDelta(this.freeLook, {
+        zoomScale: next - current,
+      });
+    }
+    this.zoomInputSource = source;
+    this.lastTransition = `camera-zoom:${source}`;
+  }
+
+  private applyCameraDragDelta(deltaX: number, deltaY: number): void {
+    if (this.cameraMode === "TACTICAL") {
+      this.tacticalCamera.alpha -= deltaX * 0.006;
+      this.tacticalCamera.beta = clamp(
+        this.tacticalCamera.beta + deltaY * 0.006,
+        this.tacticalCamera.lowerBetaLimit ?? 0.22,
+        this.tacticalCamera.upperBetaLimit ?? Math.PI - 0.22,
+      );
+    } else {
+      this.freeLook = applyOrbitFreeLookDelta(this.freeLook, {
+        yawRadians: -deltaX * 0.006,
+        pitchRadians: deltaY * 0.006,
+      });
+    }
+    this.lastTransition = `camera-free-look:${this.cameraMode}`;
+  }
+
+  private touchDistance(
+    pointerIds: readonly [number, number],
+  ): number | null {
+    const first = this.activeTouchPointers.get(pointerIds[0]);
+    const second = this.activeTouchPointers.get(pointerIds[1]);
+    if (!first || !second) return null;
+    return Math.hypot(second.x - first.x, second.y - first.y);
+  }
+
+  private tryStartPinchGesture(): boolean {
+    if (this.touchGesture.kind === "grapple") return false;
+    if (this.activeTouchPointers.size < 2) return false;
+    const pointerIds = Array.from(this.activeTouchPointers.keys()).slice(
+      0,
+      2,
+    );
+    const pair: readonly [number, number] = [
+      pointerIds[0] as number,
+      pointerIds[1] as number,
+    ];
+    const distance = this.touchDistance(pair);
+    if (distance === null || distance < PINCH_MIN_DISTANCE_PIXELS) {
+      return false;
+    }
+    this.touchGesture = {
+      kind: "pinch",
+      pointerIds: pair,
+      previousDistancePixels: distance,
+    };
+    this.suppressTouchUntilAllReleased = true;
+    this.lastTransition = "camera-pinch-start";
+    return true;
+  }
+
+  private updatePinchGesture(): void {
+    if (
+      this.touchGesture.kind !== "pinch" &&
+      !this.tryStartPinchGesture()
+    ) {
+      return;
+    }
+    if (this.touchGesture.kind !== "pinch") return;
+    const { pointerIds, previousDistancePixels } = this.touchGesture;
+    const currentDistance = this.touchDistance(pointerIds);
+    if (
+      currentDistance === null ||
+      currentDistance < PINCH_MIN_DISTANCE_PIXELS
+    ) {
+      return;
+    }
+    const ratioDelta = Math.abs(
+      currentDistance / previousDistancePixels - 1,
+    );
+    if (ratioDelta < PINCH_JITTER_RATIO) return;
+    this.applyCameraZoomFactor(
+      pinchDistancesToZoomFactor(
+        previousDistancePixels,
+        currentDistance,
+      ),
+      "pinch",
+    );
+    this.touchGesture = {
+      kind: "pinch",
+      pointerIds,
+      previousDistancePixels: currentDistance,
+    };
+  }
+
+  private clearPendingTouchGameplay(): void {
+    if (this.pendingTouchGameplayTimer === null) return;
+    window.clearTimeout(this.pendingTouchGameplayTimer);
+    this.pendingTouchGameplayTimer = null;
+  }
+
+  private clearTouchGestureState(): void {
+    const pointerIds = Array.from(this.activeTouchPointers.keys());
+    this.clearPendingTouchGameplay();
+    this.activeTouchPointers.clear();
+    this.touchGesture = { kind: "idle" };
+    this.suppressTouchUntilAllReleased = false;
+    this.canvas.classList.remove("is-touch-looking");
+    for (const pointerId of pointerIds) {
+      try {
+        if (this.canvas.hasPointerCapture(pointerId)) {
+          this.canvas.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Pointer capture may already have been released by the browser.
+      }
+    }
+  }
+
+  private bindInputs(): void {
+    const activateGameplayPointer = (): boolean => {
+      if (this.paused) return false;
+      if (
+        this.phase === "complete" ||
+        this.phase === "failed" ||
+        this.phase === "crashed"
+      ) {
+        return false;
+      }
+      this.startRun();
+      this.pointerHeld = true;
+      if (this.grappleState === "idle") this.beginHook();
+      return this.grappleState !== "idle";
+    };
+    const beginGameplayPointer = (event: PointerEvent): void => {
+      this.updatePointer(event);
+      this.updateSelection();
+      activateGameplayPointer();
+    };
+
+    const pointerMove = (event: PointerEvent): void => {
+      if (event.pointerType === "touch") {
+        const previous = this.activeTouchPointers.get(event.pointerId);
+        if (!previous) return;
+        event.preventDefault();
+        const current = {
+          x: event.clientX,
+          y: event.clientY,
+        };
+        this.activeTouchPointers.set(event.pointerId, current);
+
+        if (this.touchGesture.kind === "pinch") {
+          this.updatePinchGesture();
+          return;
+        }
+        if (
+          this.touchGesture.kind === "await-release" &&
+          this.suppressTouchUntilAllReleased &&
+          this.activeTouchPointers.size >= 2
+        ) {
+          this.updatePinchGesture();
+          return;
+        }
+        if (
+          this.touchGesture.kind === "grapple" &&
+          this.touchGesture.pointerId === event.pointerId
+        ) {
+          this.updatePointer(event);
+          return;
+        }
+        if (
+          (this.touchGesture.kind === "pending-grapple" ||
+            this.touchGesture.kind === "pending-camera") &&
+          this.touchGesture.pointerId === event.pointerId
+        ) {
+          const movement = Math.hypot(
+            current.x - this.touchGesture.start.x,
+            current.y - this.touchGesture.start.y,
+          );
+          if (this.touchGesture.kind === "pending-grapple") {
+            this.updatePointer(event);
+          }
+          if (movement < TOUCH_CAMERA_DRAG_SLOP_PIXELS) {
+            this.touchGesture = {
+              ...this.touchGesture,
+              last: current,
+            };
+            return;
+          }
+          this.clearPendingTouchGameplay();
+          this.pointerHeld = false;
+          const { start, pointerId } = this.touchGesture;
+          this.touchGesture = {
+            kind: "camera",
+            pointerId,
+            last: current,
+          };
+          this.canvas.classList.add("is-touch-looking");
+          this.applyCameraDragDelta(
+            current.x - start.x,
+            current.y - start.y,
+          );
+          return;
+        }
+        if (
+          this.touchGesture.kind === "camera" &&
+          this.touchGesture.pointerId === event.pointerId
+        ) {
+          this.applyCameraDragDelta(
+            current.x - this.touchGesture.last.x,
+            current.y - this.touchGesture.last.y,
+          );
+          this.touchGesture = {
+            kind: "camera",
+            pointerId: event.pointerId,
+            last: current,
+          };
+        }
+        return;
+      }
+
+      if (
+        this.cameraDragging &&
+        this.cameraPointerId === event.pointerId
+      ) {
+        const deltaX = event.clientX - this.cameraDragLast.x;
+        const deltaY = event.clientY - this.cameraDragLast.y;
+        this.applyCameraDragDelta(deltaX, deltaY);
+        this.cameraDragLast = { x: event.clientX, y: event.clientY };
+        return;
+      }
+      this.updatePointer(event);
+    };
+
+    const pointerDown = (event: PointerEvent): void => {
+      if (
+        this.screenshotState === "capturing" ||
+        this.screenshotState === "saving"
+      ) {
+        event.preventDefault();
+        return;
+      }
+
+      if (event.pointerType === "touch") {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        this.activeTouchPointers.set(event.pointerId, {
+          x: event.clientX,
+          y: event.clientY,
+        });
+        try {
+          this.canvas.setPointerCapture(event.pointerId);
+        } catch {
+          // Pointer capture can be unavailable in embedded browsers.
+        }
+
+        if (this.activeTouchPointers.size >= 2) {
+          if (this.touchGesture.kind === "grapple") {
+            this.lastTransition = "camera-pinch-blocked:grapple-owned";
+            return;
+          }
+          this.clearPendingTouchGameplay();
+          this.suppressTouchUntilAllReleased = true;
+          this.pointerHeld = false;
+          this.touchGesture = { kind: "await-release" };
+          this.tryStartPinchGesture();
+          return;
+        }
+        if (this.suppressTouchUntilAllReleased) return;
+        this.updatePointer(event);
+        this.updateSelection(true);
+        this.clearPendingTouchGameplay();
+        const start = { x: event.clientX, y: event.clientY };
+        const targetId = this.selectedTarget;
+        if (targetId === null) {
+          this.touchGesture = {
+            kind: "pending-camera",
+            pointerId: event.pointerId,
+            start,
+            last: start,
+          };
+          this.lastTransition = "camera-touch-pending";
+          return;
+        }
+        this.touchGesture = {
+          kind: "pending-grapple",
+          pointerId: event.pointerId,
+          targetId,
+          start,
+          last: start,
+        };
+        const pendingPointerId = event.pointerId;
+        this.pendingTouchGameplayTimer = window.setTimeout(() => {
+          this.pendingTouchGameplayTimer = null;
+          const gesture = this.touchGesture;
+          if (
+            gesture.kind !== "pending-grapple" ||
+            gesture.pointerId !== pendingPointerId ||
+            !this.activeTouchPointers.has(pendingPointerId) ||
+            this.activeTouchPointers.size !== 1 ||
+            this.suppressTouchUntilAllReleased
+          ) {
+            return;
+          }
+          this.selectedTarget = gesture.targetId;
+          this.updateReticleState();
+          const ownsGrapple = activateGameplayPointer();
+          this.touchGesture = ownsGrapple
+            ? {
+                kind: "grapple",
+                pointerId: pendingPointerId,
+                targetId: gesture.targetId,
+              }
+            : { kind: "await-release" };
+          if (!ownsGrapple) this.pointerHeld = false;
+        }, TOUCH_GAMEPLAY_COMMIT_DELAY_MS);
+        return;
+      }
+
+      if (event.button === 2) {
+        event.preventDefault();
+        this.cameraDragging = true;
+        this.cameraPointerId = event.pointerId;
+        this.cameraDragLast = { x: event.clientX, y: event.clientY };
+        this.canvas.classList.add("is-free-looking");
+        try {
+          this.canvas.setPointerCapture(event.pointerId);
+        } catch {
+          // Pointer capture can be unavailable in embedded browsers.
+        }
+        return;
+      }
+      if (event.button !== 0) return;
+      event.preventDefault();
+      beginGameplayPointer(event);
+    };
+
+    const pointerEnd = (
+      event: PointerEvent,
+      reason: "pointer-up" | "pointer-cancel",
+    ): void => {
+      if (event.pointerType === "touch") {
+        if (!this.activeTouchPointers.has(event.pointerId)) return;
+        event.preventDefault();
+        const gesture = this.touchGesture;
+        this.activeTouchPointers.delete(event.pointerId);
+
+        if (
+          gesture.kind === "pending-grapple" &&
+          gesture.pointerId === event.pointerId
+        ) {
+          this.clearPendingTouchGameplay();
+        }
+        if (
+          gesture.kind === "grapple" &&
+          gesture.pointerId === event.pointerId
+        ) {
+          this.pointerHeld = false;
+          this.releaseGrapple(reason);
+        }
+        if (
+          (gesture.kind === "camera" ||
+            gesture.kind === "pending-camera") &&
+          gesture.pointerId === event.pointerId
+        ) {
+          this.canvas.classList.remove("is-touch-looking");
+        }
+        try {
+          if (this.canvas.hasPointerCapture(event.pointerId)) {
+            this.canvas.releasePointerCapture(event.pointerId);
+          }
+        } catch {
+          // The browser may have released capture already.
+        }
+        if (this.activeTouchPointers.size === 0) {
+          this.suppressTouchUntilAllReleased = false;
+          this.touchGesture = { kind: "idle" };
+          this.canvas.classList.remove("is-touch-looking");
+        } else if (
+          !(
+            gesture.kind === "grapple" &&
+            gesture.pointerId !== event.pointerId
+          )
+        ) {
+          this.suppressTouchUntilAllReleased = true;
+          this.touchGesture = { kind: "await-release" };
+        }
+        return;
+      }
+
+      if (this.cameraPointerId === event.pointerId) {
+        this.cameraDragging = false;
+        this.cameraPointerId = null;
+        this.canvas.classList.remove("is-free-looking");
+        try {
+          if (this.canvas.hasPointerCapture(event.pointerId)) {
+            this.canvas.releasePointerCapture(event.pointerId);
+          }
+        } catch {
+          // The browser may have released capture already.
+        }
+        return;
+      }
+      if (event.button !== 0 && reason !== "pointer-cancel") return;
+      this.pointerHeld = false;
+      this.releaseGrapple(reason);
+    };
+
+    const pointerUp = (event: PointerEvent): void =>
+      pointerEnd(event, "pointer-up");
+    const pointerCancel = (event: PointerEvent): void =>
+      pointerEnd(event, "pointer-cancel");
+    const lostPointerCapture = (event: PointerEvent): void => {
+      if (
+        (event.pointerType === "touch" &&
+          this.activeTouchPointers.has(event.pointerId)) ||
+        this.cameraPointerId === event.pointerId
+      ) {
+        pointerEnd(event, "pointer-cancel");
+      }
+    };
+    const wheel = (event: WheelEvent): void => {
+      event.preventDefault();
+      this.applyCameraZoomFactor(
+        wheelDeltaToZoomFactor(
+          event.deltaY,
+          event.deltaMode,
+          this.canvas.clientHeight,
+        ),
+        "wheel",
+      );
+    };
+    const contextMenu = (event: Event): void => event.preventDefault();
+    const keyDown = (event: KeyboardEvent): void => {
+      if (event.repeat) return;
+      if (
+        this.screenshotState === "capturing" ||
+        this.screenshotState === "saving"
+      ) {
+        event.preventDefault();
+        return;
+      }
+      if (!this.screenshotLayer.hidden) {
+        event.preventDefault();
+        if (event.code === "Escape") {
+          this.closeScreenshotPreview("idle");
+        }
+        return;
+      }
+      if (event.code === "KeyR") {
+        event.preventDefault();
+        this.reset();
+      } else if (event.code === "KeyC") {
+        event.preventDefault();
+        this.resetCamera();
+      } else if (event.code === "KeyV") {
+        event.preventDefault();
+        this.cycleCameraMode();
+      } else if (event.code === "KeyT") {
+        event.preventDefault();
+        void this.captureScreenshot();
+      } else if (event.code === "KeyE") {
+        event.preventDefault();
+        this.pointerHeld = false;
+        this.releaseGrapple("emergency-cut");
+      } else if (event.code === "Enter") {
+        this.startRun();
+      } else if (event.code === "Escape") {
+        if (document.fullscreenElement) return;
+        event.preventDefault();
+        this.togglePause();
+      }
+    };
+    const blur = (): void => {
+      this.pointerHeld = false;
+      this.cameraDragging = false;
+      this.cameraPointerId = null;
+      this.canvas.classList.remove("is-free-looking");
+      this.clearTouchGestureState();
+      this.releaseGrapple("window-blur");
+    };
+
+    this.canvas.addEventListener("pointermove", pointerMove);
+    this.canvas.addEventListener("pointerdown", pointerDown);
+    this.canvas.addEventListener(
+      "lostpointercapture",
+      lostPointerCapture,
+    );
+    this.canvas.addEventListener("wheel", wheel, { passive: false });
+    this.canvas.addEventListener("contextmenu", contextMenu);
+    window.addEventListener("pointerup", pointerUp);
+    window.addEventListener("pointercancel", pointerCancel);
+    window.addEventListener("keydown", keyDown);
+    window.addEventListener("blur", blur);
+    this.disposers.push(
+      () => this.canvas.removeEventListener("pointermove", pointerMove),
+      () => this.canvas.removeEventListener("pointerdown", pointerDown),
+      () =>
+        this.canvas.removeEventListener(
+          "lostpointercapture",
+          lostPointerCapture,
+        ),
+      () => this.canvas.removeEventListener("wheel", wheel),
+      () => this.canvas.removeEventListener("contextmenu", contextMenu),
+      () => window.removeEventListener("pointerup", pointerUp),
+      () => window.removeEventListener("pointercancel", pointerCancel),
+      () => window.removeEventListener("keydown", keyDown),
+      () => window.removeEventListener("blur", blur),
+    );
+  }
+
+  private togglePause(): void {
+    if (this.phase !== "running") return;
+    this.paused = !this.paused;
+    this.pointerHeld = false;
+    this.clearTouchGestureState();
+    this.releaseGrapple(this.paused ? "pause" : "resume");
+    this.modalLayer.hidden = !this.paused;
+    if (this.paused) {
+      this.modalTitle.textContent = "일시정지";
+      this.modalCopy.textContent =
+        "3D 공전 계산을 멈췄습니다. 계속하면 현재 XYZ 속도에서 이어집니다.";
+      this.modalPrimary.textContent = "계속";
+    }
+    this.lastTransition = this.paused ? "paused" : "resumed";
+  }
+
+  private updatePointer(event: PointerEvent): void {
+    const rect = this.canvas.getBoundingClientRect();
+    this.pointerCanvas = {
+      x: clamp(event.clientX - rect.left, 0, rect.width),
+      y: clamp(event.clientY - rect.top, 0, rect.height),
+    };
+    this.pointerInitialized = true;
+  }
+
+  private activeCamera(): Camera {
+    return this.scene.activeCamera ?? this.followCamera;
+  }
+
+  private minimumRopeLengthFor(targetId: string): number {
+    const definition = TARGET_BY_ID.get(targetId);
+    const targetCollisionRadius = definition
+      ? targetDimensions(definition).collisionRadius
+      : TUNING.hook.minimumRopeLength;
+    const anchorPenetrationAllowance =
+      definition?.interaction === "anchor" ? 2 : 0;
+    return clamp(
+      TUNING.objectScales.playerDrone.collisionRadius +
+        targetCollisionRadius -
+        anchorPenetrationAllowance,
+      TUNING.hook.minimumRopeLengthRange.min,
+      TUNING.hook.minimumRopeLengthRange.max,
+    );
+  }
+
+  private earthFullGlobeVisible(): boolean {
+    const camera = this.activeCamera();
+    const distance = camera.position.length();
+    if (distance <= PHYSICS.earthRadius) return false;
+    const angularRadius = Math.asin(
+      clamp(PHYSICS.earthRadius / distance, 0, 1),
+    );
+    const target =
+      this.cameraMode === "TACTICAL"
+        ? this.tacticalCamera.target
+        : toBabylon(this.cameraPose?.target ?? this.playerBody().position);
+    const viewDirection = target.subtract(camera.position).normalize();
+    const earthDirection = camera.position.scale(-1).normalize();
+    const centerAngle = Math.acos(
+      clamp(Vector3.Dot(viewDirection, earthDirection), -1, 1),
+    );
+    const engine = this.scene.getEngine();
+    const aspect =
+      Math.max(1, engine.getRenderWidth()) /
+      Math.max(1, engine.getRenderHeight());
+    const horizontalFov =
+      2 * Math.atan(Math.tan(camera.fov / 2) * aspect);
+    const halfSmallestFov = Math.min(camera.fov, horizontalFov) / 2;
+    return centerAngle + angularRadius <= halfSmallestFov;
+  }
+
+  private projectToScreen(value: PhysicsVector3): ScreenProjection {
+    const activeCamera = this.activeCamera();
+    const engine = this.scene.getEngine();
+    const renderWidth = Math.max(1, engine.getRenderWidth());
+    const renderHeight = Math.max(1, engine.getRenderHeight());
+    const viewport = activeCamera.viewport.toGlobal(
+      renderWidth,
+      renderHeight,
+    );
+    const projected = Vector3.Project(
+      toBabylon(value),
+      Matrix.IdentityReadOnly,
+      this.scene.getTransformMatrix(),
+      viewport,
+    );
+    const rect = this.canvas.getBoundingClientRect();
+    const visible =
+      projected.z >= 0 &&
+      projected.z <= 1 &&
+      projected.x >= 0 &&
+      projected.x <= renderWidth &&
+      projected.y >= 0 &&
+      projected.y <= renderHeight;
+    return {
+      x: (projected.x / renderWidth) * rect.width,
+      y: (projected.y / renderHeight) * rect.height,
+      depth: projected.z,
+      visible,
+      occluded: this.isEarthOccluded(value),
+    };
+  }
+
+  private isEarthOccluded(value: PhysicsVector3): boolean {
+    const origin = this.activeCamera().position;
+    const target = toBabylon(value);
+    const towardTarget = target.subtract(origin);
+    const targetDistance = towardTarget.length();
+    if (targetDistance <= 0.001) return false;
+    const direction = towardTarget.scale(1 / targetDistance);
+    const closestT = clamp(-Vector3.Dot(origin, direction), 0, targetDistance);
+    const closest = origin.add(direction.scale(closestT));
+    return (
+      closestT > 0.001 &&
+      closestT < targetDistance - 0.001 &&
+      closest.length() < PHYSICS.earthRadius + 2
+    );
+  }
+
+  private playerBody(): OrbitBody3D {
+    return this.bodyById(PLAYER_ID);
+  }
+
+  private bodyByIdOrNull(id: string): OrbitBody3D | null {
+    return (
+      this.simulation.bodies.find((candidate) => candidate.id === id) ??
+      null
+    );
+  }
+
+  private bodyById(id: string): OrbitBody3D {
+    const body = this.bodyByIdOrNull(id);
+    if (!body) throw new Error(`3D orbit body "${id}" is missing`);
+    return body;
+  }
+
+  private orbitalNormal(body: OrbitBody3D): PhysicsVector3 {
+    const angularMomentum = crossVector3(body.position, body.velocity);
+    if (magnitudeVector3(angularMomentum) < 1e-6) {
+      return { x: 0, y: 1, z: 0 };
+    }
+    return normalizeVector3(angularMomentum);
+  }
+
+  private vectorState(
+    value: PhysicsVector3,
+    digits = 3,
+  ): { x: number; y: number; z: number } {
+    return {
+      x: round(value.x, digits),
+      y: round(value.y, digits),
+      z: round(value.z, digits),
+    };
+  }
+
+  private projectionState(projection: ScreenProjection): {
+    x: number;
+    y: number;
+    depth: number;
+    visible: boolean;
+    occluded: boolean;
+  } {
+    return {
+      x: round(projection.x, 1),
+      y: round(projection.y, 1),
+      depth: round(projection.depth, 4),
+      visible: projection.visible,
+      occluded: projection.occluded,
+    };
+  }
+
+  private createMaterial(
+    name: string,
+    diffuseHex: string,
+    emissiveHex: string,
+    alpha = 1,
+  ): StandardMaterial {
+    const material = new StandardMaterial(name, this.scene);
+    material.diffuseColor = color(diffuseHex);
+    material.emissiveColor = color(emissiveHex).scale(0.4);
+    material.specularColor = color("#243a4e");
+    material.roughness = 0.48;
+    material.alpha = alpha;
+    return material;
+  }
+
+  private createMissileVisual(): TransformNode {
+    const root = new TransformNode(
+      "orbit-3d-earth-defense-missile",
+      this.scene,
+    );
+    root.rotationQuaternion = Quaternion.Identity();
+
+    const bodyMaterial = this.createMaterial(
+      "orbit-3d-missile-body-material",
+      "#e9edf3",
+      "#ff4f63",
+    );
+    const body = MeshBuilder.CreateCylinder(
+      "orbit-3d-missile-body",
+      {
+        height: 3.3,
+        diameter: 0.78,
+        tessellation: 12,
+      },
+      this.scene,
+    );
+    body.parent = root;
+    body.rotation.x = Math.PI / 2;
+    body.material = bodyMaterial;
+    body.isPickable = false;
+
+    const nose = MeshBuilder.CreateCylinder(
+      "orbit-3d-missile-nose",
+      {
+        height: 1.25,
+        diameterTop: 0,
+        diameterBottom: 0.8,
+        tessellation: 12,
+      },
+      this.scene,
+    );
+    nose.parent = root;
+    nose.rotation.x = Math.PI / 2;
+    nose.position.z = 2.18;
+    nose.material = this.createMaterial(
+      "orbit-3d-missile-nose-material",
+      "#ff4f63",
+      "#ff193d",
+    );
+    nose.isPickable = false;
+
+    const finMaterial = this.createMaterial(
+      "orbit-3d-missile-fin-material",
+      "#ff9d42",
+      "#ff4f2f",
+    );
+    [
+      { x: 0.75, y: 0 },
+      { x: -0.75, y: 0 },
+      { x: 0, y: 0.75 },
+      { x: 0, y: -0.75 },
+    ].forEach(({ x, y }, index) => {
+      const fin = MeshBuilder.CreateBox(
+        `orbit-3d-missile-fin-${index}`,
+        { width: 1.05, height: 0.18, depth: 1.1 },
+        this.scene,
+      );
+      fin.parent = root;
+      fin.position.set(x, y, -1.1);
+      fin.rotation.z = index >= 2 ? Math.PI / 2 : 0;
+      fin.material = finMaterial;
+      fin.isPickable = false;
+    });
+
+    const flame = MeshBuilder.CreateSphere(
+      "orbit-3d-missile-flame",
+      { diameter: 1.05, segments: 8 },
+      this.scene,
+    );
+    flame.parent = root;
+    flame.position.z = -2.1;
+    flame.scaling.z = 2.1;
+    flame.material = this.createMaterial(
+      "orbit-3d-missile-flame-material",
+      "#ffe17a",
+      "#ff3b30",
+      0.94,
+    );
+    flame.isPickable = false;
+
+    return root;
+  }
+
+  private createPlayerVisual(): TransformNode {
+    const root = new TransformNode("munch-01-3d-visual", this.scene);
+    root.rotationQuaternion = Quaternion.Identity();
+    root.scaling.setAll(
+      TUNING.objectScales.playerDrone.visualDiameter / 37,
+    );
+
+    const core = MeshBuilder.CreateCylinder(
+      "munch-3d-core",
+      {
+        height: 17,
+        diameter: 11,
+        tessellation: 18,
+      },
+      this.scene,
+    );
+    core.parent = root;
+    core.rotation.x = Math.PI / 2;
+    core.material = this.createMaterial(
+      "munch-3d-core-material",
+      "#143044",
+      "#1d7d9d",
+    );
+    core.isPickable = false;
+
+    const nose = MeshBuilder.CreateCylinder(
+      "munch-3d-nose",
+      {
+        height: 8,
+        diameterTop: 0,
+        diameterBottom: 8,
+        tessellation: 16,
+      },
+      this.scene,
+    );
+    nose.parent = root;
+    nose.rotation.x = Math.PI / 2;
+    nose.position.z = 12;
+    nose.material = this.createMaterial(
+      "munch-3d-nose-material",
+      "#dffaff",
+      "#83eeff",
+    );
+    nose.isPickable = false;
+
+    const ring = MeshBuilder.CreateTorus(
+      "munch-3d-ring",
+      { diameter: 19, thickness: 2.2, tessellation: 32 },
+      this.scene,
+    );
+    ring.parent = root;
+    ring.rotation.x = Math.PI / 2;
+    ring.position.z = -2;
+    ring.material = this.createMaterial(
+      "munch-3d-ring-material",
+      "#4dcce9",
+      "#55e4ff",
+    );
+    ring.isPickable = false;
+
+    const panelMaterial = this.createMaterial(
+      "munch-3d-panel-material",
+      "#1d3f7d",
+      "#2858a0",
+    );
+    [-12, 12].forEach((x, index) => {
+      const panel = MeshBuilder.CreateBox(
+        `munch-3d-panel-${index}`,
+        { width: 13, height: 5, depth: 1.2 },
+        this.scene,
+      );
+      panel.parent = root;
+      panel.position.set(x, 0, -1);
+      panel.material = panelMaterial;
+      panel.isPickable = false;
+    });
+
+    const eye = MeshBuilder.CreateSphere(
+      "munch-3d-eye",
+      { diameter: 3.2, segments: 10 },
+      this.scene,
+    );
+    eye.parent = root;
+    eye.position.set(0, 3, 8);
+    eye.material = this.createMaterial(
+      "munch-3d-eye-material",
+      "#ffffff",
+      "#8ef5ff",
+    );
+    eye.isPickable = false;
+
+    const cargoMaterial = this.createMaterial(
+      "munch-3d-collected-cargo-material",
+      "#5dffca",
+      "#39cfa7",
+    );
+    const cargoSockets = [
+      [-8, 5, -7],
+      [8, 4, -8],
+      [-7, -5, -5],
+      [7, -5, -6],
+      [-5, 8, 0],
+      [5, 8, -1],
+    ] as const;
+    cargoSockets.forEach(([x, y, z], index) => {
+      const cargo = MeshBuilder.CreateBox(
+        `munch-3d-collected-cargo-${index}`,
+        {
+          width: 4.2 + (index % 2) * 1.2,
+          height: 3.2,
+          depth: 3.6,
+        },
+        this.scene,
+      );
+      cargo.parent = root;
+      cargo.position.set(x, y, z);
+      cargo.rotation.set(index * 0.37, index * 0.21, index * -0.29);
+      cargo.material = cargoMaterial;
+      cargo.isPickable = false;
+      cargo.setEnabled(false);
+      this.collectedCargoVisuals.push(cargo);
+    });
+
+    return root;
+  }
+
+  private createSceneryVisuals(): void {
+    const sources = new Map<OrbitScenerySlot["visualKind"], Mesh>();
+
+    for (const slot of ORBIT_SCENERY_SLOTS) {
+      const source = sources.get(slot.visualKind);
+      const visual =
+        source === undefined
+          ? this.createScenerySource(slot)
+          : source.createInstance(`${slot.id}-instance`);
+      if (source === undefined) sources.set(slot.visualKind, visual as Mesh);
+      visual.name = slot.id;
+      visual.isPickable = false;
+      visual.metadata = {
+        orbitScenery: true,
+        interactive: false,
+        hasPhysics: false,
+      };
+      visual.setEnabled(false);
+      this.sceneryVisuals.set(slot.id, visual);
+    }
+  }
+
+  private createScenerySource(slot: OrbitScenerySlot): Mesh {
+    const source =
+      slot.visualKind === "scrap"
+        ? MeshBuilder.CreatePolyhedron(
+            `${slot.id}-source`,
+            { type: 1, size: 1.8 },
+            this.scene,
+          )
+        : slot.visualKind === "cargo"
+          ? MeshBuilder.CreateBox(
+              `${slot.id}-source`,
+              { width: 2.4, height: 1.5, depth: 1.8 },
+              this.scene,
+            )
+          : MeshBuilder.CreateCylinder(
+              `${slot.id}-source`,
+              {
+                height: 2.8,
+                diameter: 1.15,
+                tessellation: 8,
+              },
+              this.scene,
+            );
+    const palette =
+      slot.visualKind === "scrap"
+        ? { diffuse: "#7896a2", emissive: "#28424e" }
+        : slot.visualKind === "cargo"
+          ? { diffuse: "#738299", emissive: "#33445b" }
+          : { diffuse: "#928460", emissive: "#4d432b" };
+    source.material = this.createMaterial(
+      `orbit-scenery-${slot.visualKind}-material`,
+      palette.diffuse,
+      palette.emissive,
+      0.74,
+    );
+    source.isPickable = false;
+    return source;
+  }
+
+  private createTargetVisual(
+    definition: TargetDefinition,
+  ): TransformNode {
+    const root = new TransformNode(`${definition.id}-visual`, this.scene);
+    const dimensions = targetDimensions(definition);
+    const bodyColor = targetBodyColor(definition);
+    const sourceDiameter =
+      definition.visualKind === "scrap"
+        ? 20
+        : definition.visualKind === "cargo"
+          ? 16
+          : 90;
+    const visualScale = dimensions.visualDiameter / sourceDiameter;
+    root.scaling.setAll(visualScale);
+    const material = this.createMaterial(
+      `${definition.id}-material`,
+      bodyColor,
+      bodyColor,
+    );
+
+    if (definition.visualKind === "scrap") {
+      const scrap = MeshBuilder.CreatePolyhedron(
+        `${definition.id}-mesh`,
+        { type: 1, size: 8 },
+        this.scene,
+      );
+      scrap.parent = root;
+      scrap.scaling.set(1.35, 0.55, 1);
+      scrap.material = material;
+      scrap.isPickable = false;
+      const shard = MeshBuilder.CreateBox(
+        `${definition.id}-shard`,
+        { width: 11, height: 1.8, depth: 4 },
+        this.scene,
+      );
+      shard.parent = root;
+      shard.position.set(5, -2, 2);
+      shard.rotation.z = 0.7;
+      shard.material = material;
+      shard.isPickable = false;
+    } else if (definition.visualKind === "cargo") {
+      const cargo = MeshBuilder.CreateBox(
+        `${definition.id}-mesh`,
+        { width: 16, height: 13, depth: 11 },
+        this.scene,
+      );
+      cargo.parent = root;
+      cargo.material = material;
+      cargo.isPickable = false;
+      const strapMaterial = this.createMaterial(
+        `${definition.id}-strap-material`,
+        "#e8f0f3",
+        "#3f5260",
+      );
+      const strap = MeshBuilder.CreateBox(
+        `${definition.id}-strap`,
+        { width: 3, height: 14, depth: 11.5 },
+        this.scene,
+      );
+      strap.parent = root;
+      strap.material = strapMaterial;
+      strap.isPickable = false;
+    } else {
+      const core = MeshBuilder.CreateBox(
+        `${definition.id}-core`,
+        { width: 18, height: 18, depth: 16 },
+        this.scene,
+      );
+      core.parent = root;
+      core.material = material;
+      core.isPickable = false;
+      const panelMaterial = this.createMaterial(
+        `${definition.id}-panel-material`,
+        "#1c3474",
+        "#3458b0",
+      );
+      [-28, 28].forEach((x, index) => {
+        const panel = MeshBuilder.CreateBox(
+          `${definition.id}-panel-${index}`,
+          { width: 34, height: 12, depth: 2.2 },
+          this.scene,
+        );
+        panel.parent = root;
+        panel.position.x = x;
+        panel.material = panelMaterial;
+        panel.isPickable = false;
+      });
+      const dish = MeshBuilder.CreateSphere(
+        `${definition.id}-dish`,
+        {
+          diameter: 11,
+          segments: 14,
+          slice: 0.5,
+        },
+        this.scene,
+      );
+      dish.parent = root;
+      dish.position.y = 12;
+      dish.material = this.createMaterial(
+        `${definition.id}-dish-material`,
+        "#e6edf0",
+        "#5d6970",
+      );
+      dish.isPickable = false;
+    }
+
+    const roleRing = MeshBuilder.CreateTorus(
+      `${definition.id}-role-ring`,
+      {
+        diameter: sourceDiameter * 1.28,
+        thickness: Math.max(0.8, sourceDiameter * 0.035),
+        tessellation: 32,
+      },
+      this.scene,
+    );
+    roleRing.parent = root;
+    roleRing.rotation.x = Math.PI / 2;
+    roleRing.material = this.createMaterial(
+      `${definition.id}-role-ring-material`,
+      TARGET_ROLE_COLORS[definition.interaction],
+      TARGET_ROLE_COLORS[definition.interaction],
+      definition.interaction === "food" ? 0.16 : 0.22,
+    );
+    roleRing.isPickable = false;
+
+    const halo = MeshBuilder.CreateSphere(
+      `${definition.id}-pick-volume`,
+      {
+        diameter: (dimensions.pickRadius * 2) / visualScale,
+        segments: 12,
+      },
+      this.scene,
+    );
+    halo.parent = root;
+    const haloMaterial = this.createMaterial(
+      `${definition.id}-pick-material`,
+      TARGET_ROLE_COLORS[definition.interaction],
+      TARGET_ROLE_COLORS[definition.interaction],
+      0.055,
+    );
+    haloMaterial.wireframe = true;
+    halo.material = haloMaterial;
+    halo.visibility = 0;
+    halo.isPickable = true;
+    halo.metadata = {
+      hookTargetId: definition.id,
+      interaction: definition.interaction,
+    };
+    this.targetPickVolumes.set(definition.id, halo);
+
+    if (ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED) {
+      const label = this.createLabel(
+        definition.id,
+        targetWorldLabel(definition),
+        bodyColor,
+      );
+      this.targetLabels.set(definition.id, label);
+    }
+    return root;
+  }
+
+  private createTargetMarker(
+    definition: TargetDefinition,
+  ): TargetMarkerVisual {
+    const material = this.createMaterial(
+      `${definition.id}-readability-marker-material`,
+      TARGET_ROLE_COLORS[definition.interaction],
+      TARGET_ROLE_COLORS[definition.interaction],
+      0.78,
+    );
+    const roleColor = color(TARGET_ROLE_COLORS[definition.interaction]);
+    material.disableLighting = true;
+    material.diffuseColor.copyFrom(roleColor);
+    material.emissiveColor.copyFrom(roleColor);
+    material.specularColor = Color3.Black();
+    material.disableDepthWrite = true;
+
+    const mesh = MeshBuilder.CreateTorus(
+      `${definition.id}-readability-marker`,
+      {
+        diameter: 1,
+        thickness: definition.interaction === "food" ? 0.07 : 0.09,
+        tessellation: definition.interaction === "food" ? 36 : 4,
+      },
+      this.scene,
+    );
+    mesh.material = material;
+    mesh.rotation.x = Math.PI / 2;
+    if (definition.interaction === "anchor") {
+      mesh.rotation.z = Math.PI / 4;
+    }
+    mesh.billboardMode = Mesh.BILLBOARDMODE_ALL;
+    mesh.renderingGroupId = 2;
+    mesh.isPickable = false;
+    mesh.metadata = {
+      readabilityMarker: true,
+      role: definition.interaction,
+      targetId: definition.id,
+    };
+    mesh.setEnabled(false);
+    return { mesh, material };
+  }
+
+  private createLabel(
+    id: string,
+    text: string,
+    textColor: string,
+  ): Mesh {
+    const texture = new DynamicTexture(
+      `${id}-label-texture`,
+      {
+        width:
+          ORBIT_TARGET_PROTOTYPE_LABEL_LAYOUT.textureWidthPixels,
+        height:
+          ORBIT_TARGET_PROTOTYPE_LABEL_LAYOUT.textureHeightPixels,
+      },
+      this.scene,
+      false,
+    );
+    texture.hasAlpha = true;
+    const lines = splitPrototypeWorldLabel(text);
+    const baselines = prototypeLabelLineBaselines(lines.length);
+    lines.forEach((line, index) => {
+      texture.drawText(
+        line,
+        null,
+        baselines[index] ??
+          ORBIT_TARGET_PROTOTYPE_LABEL_LAYOUT.centerBaselinePixels,
+        `700 ${ORBIT_TARGET_PROTOTYPE_LABEL_LAYOUT.fontSizePixels}px Arial`,
+        textColor,
+        index === 0 ? "rgba(3, 8, 18, 0.84)" : null,
+        true,
+        index === lines.length - 1,
+      );
+    });
+    const material = new StandardMaterial(
+      `${id}-label-material`,
+      this.scene,
+    );
+    material.disableLighting = true;
+    material.emissiveColor = Color3.White();
+    material.diffuseTexture = texture;
+    material.opacityTexture = texture;
+    material.backFaceCulling = false;
+    const plane = MeshBuilder.CreatePlane(
+      `${id}-label`,
+      {
+        width:
+          ORBIT_TARGET_PROTOTYPE_LABEL_LAYOUT.textureWidthPixels /
+          ORBIT_TARGET_PROTOTYPE_LABEL_LAYOUT.textureHeightPixels,
+        height: 1,
+      },
+      this.scene,
+    );
+    plane.material = material;
+    plane.billboardMode = Mesh.BILLBOARDMODE_ALL;
+    plane.isPickable = false;
+    return plane;
+  }
+}

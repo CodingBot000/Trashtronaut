@@ -16,6 +16,7 @@ import {
   createEarth,
   createMoon,
   createStarfield,
+  type EarthVisual,
 } from "../celestial/CelestialEnvironment";
 import {
   normalizeVec3d,
@@ -34,8 +35,7 @@ export class OrbitalValidationScene implements SceneScreen {
   readonly scene: Scene;
   private readonly referenceOrbit = new ReferenceOrbit();
   private readonly marker: Mesh;
-  private readonly earthRoot;
-  private readonly clouds;
+  private readonly earth: EarthVisual;
   private readonly telemetry: HTMLElement;
   private trail: Vector3[] = [];
   private trailMesh: LinesMesh | null = null;
@@ -54,14 +54,15 @@ export class OrbitalValidationScene implements SceneScreen {
     this.scene.clearColor = new Color4(0.002, 0.008, 0.028, 1);
     createStarfield(this.scene, 80, services.qualityPreset.starCount);
     addSpaceLighting(this.scene);
-    const earth = createEarth(this.scene, {
+    const earthDebug = new URLSearchParams(window.location.search);
+    this.earth = createEarth(this.scene, {
       radius: this.renderEarthRadius,
       position: Vector3.Zero(),
       name: "orbit-earth",
       textureSize: services.qualityPreset.earthTextureSize,
+      enableCityMarkers: earthDebug.has("earthCities"),
     });
-    this.earthRoot = earth.root;
-    this.clouds = earth.clouds;
+    if (earthDebug.has("earthNight")) this.earth.setTwilight(1);
     createMoon(this.scene, new Vector3(20, 8, 16), 1.1);
 
     const camera = new ArcRotateCamera(
@@ -77,6 +78,7 @@ export class OrbitalValidationScene implements SceneScreen {
     camera.wheelPrecision = 25;
     camera.panningSensibility = 0;
     camera.attachControl(canvas, true);
+    this.earth.constrainCamera(camera);
 
     this.marker = MeshBuilder.CreateSphere(
       "orbiter-marker",
@@ -119,8 +121,7 @@ export class OrbitalValidationScene implements SceneScreen {
   }
 
   update(deltaS: number): void {
-    this.earthRoot.rotation.y += deltaS * 0.01;
-    this.clouds.rotation.y += deltaS * 0.009;
+    this.earth.update(deltaS);
     if (!this.paused && !this.referenceOrbit.state.reentered) {
       this.accumulatorS += deltaS * this.timeScale;
       const steps = Math.min(600, Math.floor(this.accumulatorS));
@@ -161,6 +162,16 @@ export class OrbitalValidationScene implements SceneScreen {
           metrics.apoapsisAltitudeM === null
             ? null
             : Number((metrics.apoapsisAltitudeM / 1000).toFixed(2)),
+      },
+      visual: {
+        earthTexture: {
+          format: "KTX2 ETC1S",
+          ...this.earth.textureState,
+        },
+        cityMarkersVisible:
+          new URLSearchParams(window.location.search).has("earthCities"),
+        twilightPreview:
+          new URLSearchParams(window.location.search).has("earthNight"),
       },
       controls: {
         reset: "button",

@@ -10,7 +10,13 @@ import type {
   RendererBackend,
 } from "../platform/BrowserCompatibility";
 
-export type ScreenName = "menu" | "orbit" | "stage" | "result";
+export type ScreenName =
+  | "menu"
+  | "orbit"
+  | "stage"
+  | "orbit-3d"
+  | "orbit-2d"
+  | "result";
 
 export interface ResultData {
   readonly outcome: "success" | "emergency-recovery" | "failure";

@@ -322,6 +322,7 @@ export class Stage01Scene implements SceneScreen {
       return;
     }
     this.elapsedS += deltaS;
+    this.earth.update(deltaS);
     this.updateControls(deltaS);
     this.updateFreeItems(deltaS);
     this.updateObjective();
@@ -366,6 +367,9 @@ export class Stage01Scene implements SceneScreen {
           size: this.earth.textureState.size,
           dayLoaded: this.earth.textureState.dayLoaded,
           nightLoaded: this.earth.textureState.nightLoaded,
+          cloudLoaded: this.earth.textureState.cloudLoaded,
+          citiesLoaded: this.earth.textureState.citiesLoaded,
+          cityCount: this.earth.textureState.cityCount,
         },
         quality: this.services.qualityPreset.level,
         bloom: this.glow.intensity > 0,

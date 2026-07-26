@@ -18,11 +18,13 @@ import {
   addSpaceLighting,
   createEarth,
   createStarfield,
+  type EarthVisual,
 } from "../celestial/CelestialEnvironment";
 
 export class ResultScene implements SceneScreen {
   readonly scene: Scene;
   private readonly cluster: TransformNode;
+  private readonly earth: EarthVisual;
   private elapsedS = 0;
   private readonly disposers: Array<() => void> = [];
 
@@ -36,7 +38,7 @@ export class ResultScene implements SceneScreen {
     this.scene.clearColor = new Color4(0.003, 0.009, 0.03, 1);
     createStarfield(this.scene, 80, services.qualityPreset.starCount);
     addSpaceLighting(this.scene);
-    createEarth(this.scene, {
+    this.earth = createEarth(this.scene, {
       radius: 14,
       position: new Vector3(0, -19, 18),
       name: "result-earth",
@@ -114,6 +116,7 @@ export class ResultScene implements SceneScreen {
 
   update(deltaS: number): void {
     this.elapsedS += deltaS;
+    this.earth.update(deltaS);
     this.cluster.rotation.y += deltaS * 0.3;
     this.cluster.rotation.x = Math.sin(this.elapsedS * 0.35) * 0.1;
   }

@@ -1,0 +1,634 @@
+import type { OrbitObjectScaleId } from "./OrbitHookTuning";
+import type { Vector3 } from "./Vector3";
+
+const DEGREES_TO_RADIANS = Math.PI / 180;
+const UINT32_RANGE = 0x1_0000_0000;
+
+export type OrbitSpawnRole = "food" | "anchor";
+export type OrbitSpawnSector = "hookable" | "approach" | "horizon";
+export type OrbitSpawnArchetypeId = "scrap" | "cargo" | "satellite";
+export type OrbitSpawnVisualKind = OrbitSpawnArchetypeId;
+export type OrbitBehaviorSizeClass = "small" | "medium" | "large";
+export type OrbitScenerySizeClass =
+  | "micro"
+  | "small"
+  | "medium"
+  | "large";
+export type OrbitSceneryScreenCell =
+  | "upper-left"
+  | "upper-center"
+  | "upper-right"
+  | "mid-left"
+  | "mid-right"
+  | "lower-left"
+  | "lower-center"
+  | "lower-right";
+
+export interface OrbitSpawnArchetype {
+  readonly id: OrbitSpawnArchetypeId;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly interaction: OrbitSpawnRole;
+  readonly mass: number;
+  readonly resourceYield: number;
+  readonly respawnDelaySeconds: number;
+  readonly visualKind: OrbitSpawnVisualKind;
+  readonly scaleId: Exclude<OrbitObjectScaleId, "playerDrone">;
+  readonly fallbackColor: string;
+}
+
+export interface OrbitBehaviorSpawnRecipe {
+  /** Stable initial instance ID. The original three prototype IDs are retained. */
+  readonly id: string;
+  readonly slotId: string;
+  readonly archetypeId: OrbitSpawnArchetypeId;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly interaction: OrbitSpawnRole;
+  readonly mass: number;
+  readonly resourceYield: number;
+  readonly respawnDelaySeconds: number;
+  readonly visualKind: OrbitSpawnVisualKind;
+  readonly scaleId: Exclude<OrbitObjectScaleId, "playerDrone">;
+  readonly color: string;
+  readonly sizeClass: OrbitBehaviorSizeClass;
+  readonly sizeMultiplier: number;
+  readonly sector: OrbitSpawnSector;
+  readonly radius: OrbitSpawnRadiusLane;
+  readonly aheadAngleDegrees: number;
+  readonly angleRadians: number;
+  readonly respawnAheadRadians: number;
+  readonly inclinationDegrees: OrbitSpawnInclinationLane;
+  readonly inclinationLabel: string;
+  readonly orbitNormal: Vector3;
+}
+
+export interface OrbitScenerySlot {
+  readonly id: string;
+  readonly slotIndex: number;
+  readonly visualKind: OrbitSpawnVisualKind;
+  readonly preferredScreenCell: OrbitSceneryScreenCell;
+  readonly preferredScreenAnchor: Readonly<{
+    readonly x: number;
+    readonly y: number;
+  }>;
+  readonly initialAheadDegrees: number;
+  readonly orbitRadius: number;
+  readonly inclinationDegrees: number;
+  readonly angularSpeedRatio: number;
+  readonly sizeClass: OrbitScenerySizeClass;
+  readonly visualScale: number;
+  readonly spinRadiansPerSecond: number;
+  readonly interactive: false;
+  readonly hasPhysics: false;
+  readonly pickable: false;
+  readonly hasLabel: false;
+}
+
+export interface OrbitVisibleCountBudget {
+  readonly min: number;
+  readonly target: number;
+  readonly max: number;
+}
+
+export const ORBIT_SPAWN_RADIUS_LANES = Object.freeze([
+  136,
+  145,
+  156,
+] as const);
+export type OrbitSpawnRadiusLane =
+  (typeof ORBIT_SPAWN_RADIUS_LANES)[number];
+
+export const ORBIT_SPAWN_INCLINATION_LANES = Object.freeze([
+  -24,
+  -12,
+  0,
+  12,
+  24,
+] as const);
+export type OrbitSpawnInclinationLane =
+  (typeof ORBIT_SPAWN_INCLINATION_LANES)[number];
+
+export const ORBIT_SCENERY_SCREEN_CELLS = Object.freeze([
+  "upper-left",
+  "upper-center",
+  "upper-right",
+  "mid-left",
+  "mid-right",
+  "lower-left",
+  "lower-center",
+  "lower-right",
+] as const satisfies readonly OrbitSceneryScreenCell[]);
+
+export const ORBIT_SPAWN_DENSITY_BUDGET = Object.freeze({
+  auditIntervalSeconds: 0.25,
+  emergencyTelegraphSeconds: 0.35,
+  behavior: Object.freeze({
+    activeCount: 24,
+    poolCapacity: 32,
+    reserveCount: 8,
+    foodCount: 18,
+    anchorCount: 6,
+    visible: Object.freeze({
+      min: 12,
+      target: 14,
+      max: 18,
+    } satisfies OrbitVisibleCountBudget),
+    inHookRange: Object.freeze({
+      min: 6,
+      target: 7,
+      max: 9,
+    } satisfies OrbitVisibleCountBudget),
+    foodInHookRangeMin: 3,
+    anchorInHookRangeMin: 1,
+  }),
+  scenery: Object.freeze({
+    poolCapacity: 56,
+    visible: Object.freeze({
+      min: 20,
+      target: 28,
+      max: 30,
+    } satisfies OrbitVisibleCountBudget),
+  }),
+  screen: Object.freeze({
+    totalVisible: Object.freeze({
+      min: 32,
+      target: 42,
+      max: 48,
+    } satisfies OrbitVisibleCountBudget),
+    markerMaximum: 8,
+    labelMaximum: 1,
+  }),
+});
+
+export const ORBIT_SPAWN_ARCHETYPES: Readonly<
+  Record<OrbitSpawnArchetypeId, OrbitSpawnArchetype>
+> = Object.freeze({
+  scrap: Object.freeze({
+    id: "scrap",
+    label: "경사 고철",
+    shortLabel: "고철 · 먹이 · 자원 +1",
+    interaction: "food",
+    mass: 0.25,
+    resourceYield: 1,
+    respawnDelaySeconds: 2.5,
+    visualKind: "scrap",
+    scaleId: "smallScrap",
+    fallbackColor: "#5dffca",
+  }),
+  cargo: Object.freeze({
+    id: "cargo",
+    label: "회수 화물",
+    shortLabel: "회수 화물 · 먹이 · 자원 +2",
+    interaction: "food",
+    mass: 1,
+    resourceYield: 2,
+    respawnDelaySeconds: 4,
+    visualKind: "cargo",
+    scaleId: "cargo",
+    fallbackColor: "#63e8ff",
+  }),
+  satellite: Object.freeze({
+    id: "satellite",
+    label: "작동 중인 위성",
+    shortLabel: "작동 위성 · 금지 · 충돌 피해",
+    interaction: "anchor",
+    mass: 6,
+    resourceYield: 0,
+    respawnDelaySeconds: 0,
+    visualKind: "satellite",
+    scaleId: "largeSatellite",
+    fallbackColor: "#ffd166",
+  }),
+});
+
+interface BehaviorSpawnBlueprint {
+  readonly id: string;
+  readonly archetypeId: OrbitSpawnArchetypeId;
+  readonly sector: OrbitSpawnSector;
+  readonly radius: OrbitSpawnRadiusLane;
+  readonly aheadAngleDegrees: number;
+  readonly inclinationDegrees: OrbitSpawnInclinationLane;
+}
+
+const BEHAVIOR_SPAWN_BLUEPRINTS: readonly BehaviorSpawnBlueprint[] =
+  Object.freeze([
+    // Immediate hook-range choices: five foods and one recovery anchor.
+    {
+      id: "light-scrap-3d",
+      archetypeId: "scrap",
+      sector: "hookable",
+      radius: 145,
+      aheadAngleDegrees: 6,
+      inclinationDegrees: -24,
+    },
+    {
+      id: "equal-cargo-3d",
+      archetypeId: "cargo",
+      sector: "hookable",
+      radius: 156,
+      aheadAngleDegrees: 9,
+      inclinationDegrees: 12,
+    },
+    {
+      id: "heavy-satellite-3d",
+      archetypeId: "satellite",
+      sector: "hookable",
+      radius: 136,
+      aheadAngleDegrees: 14,
+      inclinationDegrees: 0,
+    },
+    {
+      id: "orbit-scrap-hook-04",
+      archetypeId: "scrap",
+      sector: "hookable",
+      radius: 136,
+      aheadAngleDegrees: 5,
+      inclinationDegrees: 24,
+    },
+    {
+      id: "orbit-cargo-hook-05",
+      archetypeId: "cargo",
+      sector: "hookable",
+      radius: 145,
+      aheadAngleDegrees: 11,
+      inclinationDegrees: -12,
+    },
+    {
+      id: "orbit-scrap-hook-06",
+      archetypeId: "scrap",
+      sector: "hookable",
+      radius: 156,
+      aheadAngleDegrees: 13,
+      inclinationDegrees: 0,
+    },
+
+    // Approach choices: seven foods and three anchors.
+    {
+      id: "orbit-scrap-approach-01",
+      archetypeId: "scrap",
+      sector: "approach",
+      radius: 136,
+      aheadAngleDegrees: 18,
+      inclinationDegrees: -12,
+    },
+    {
+      id: "orbit-cargo-approach-02",
+      archetypeId: "cargo",
+      sector: "approach",
+      radius: 145,
+      aheadAngleDegrees: 20,
+      inclinationDegrees: 24,
+    },
+    {
+      id: "orbit-satellite-approach-03",
+      archetypeId: "satellite",
+      sector: "approach",
+      radius: 156,
+      aheadAngleDegrees: 22,
+      inclinationDegrees: -24,
+    },
+    {
+      id: "orbit-scrap-approach-04",
+      archetypeId: "scrap",
+      sector: "approach",
+      radius: 145,
+      aheadAngleDegrees: 24,
+      inclinationDegrees: 0,
+    },
+    {
+      id: "orbit-cargo-approach-05",
+      archetypeId: "cargo",
+      sector: "approach",
+      radius: 136,
+      aheadAngleDegrees: 26,
+      inclinationDegrees: 12,
+    },
+    {
+      id: "orbit-scrap-approach-06",
+      archetypeId: "scrap",
+      sector: "approach",
+      radius: 156,
+      aheadAngleDegrees: 28,
+      inclinationDegrees: -12,
+    },
+    {
+      id: "orbit-satellite-approach-07",
+      archetypeId: "satellite",
+      sector: "approach",
+      radius: 145,
+      aheadAngleDegrees: 30,
+      inclinationDegrees: 24,
+    },
+    {
+      id: "orbit-cargo-approach-08",
+      archetypeId: "cargo",
+      sector: "approach",
+      radius: 156,
+      aheadAngleDegrees: 32,
+      inclinationDegrees: 0,
+    },
+    {
+      id: "orbit-scrap-approach-09",
+      archetypeId: "scrap",
+      sector: "approach",
+      radius: 136,
+      aheadAngleDegrees: 33,
+      inclinationDegrees: -24,
+    },
+    {
+      id: "orbit-satellite-approach-10",
+      archetypeId: "satellite",
+      sector: "approach",
+      radius: 156,
+      aheadAngleDegrees: 34,
+      inclinationDegrees: 12,
+    },
+
+    // Horizon choices: six foods and two anchors.
+    {
+      id: "orbit-cargo-horizon-01",
+      archetypeId: "cargo",
+      sector: "horizon",
+      radius: 145,
+      aheadAngleDegrees: 38,
+      inclinationDegrees: -24,
+    },
+    {
+      id: "orbit-scrap-horizon-02",
+      archetypeId: "scrap",
+      sector: "horizon",
+      radius: 156,
+      aheadAngleDegrees: 41,
+      inclinationDegrees: 12,
+    },
+    {
+      id: "orbit-satellite-horizon-03",
+      archetypeId: "satellite",
+      sector: "horizon",
+      radius: 136,
+      aheadAngleDegrees: 44,
+      inclinationDegrees: 24,
+    },
+    {
+      id: "orbit-cargo-horizon-04",
+      archetypeId: "cargo",
+      sector: "horizon",
+      radius: 136,
+      aheadAngleDegrees: 47,
+      inclinationDegrees: 0,
+    },
+    {
+      id: "orbit-scrap-horizon-05",
+      archetypeId: "scrap",
+      sector: "horizon",
+      radius: 145,
+      aheadAngleDegrees: 50,
+      inclinationDegrees: -12,
+    },
+    {
+      id: "orbit-cargo-horizon-06",
+      archetypeId: "cargo",
+      sector: "horizon",
+      radius: 156,
+      aheadAngleDegrees: 53,
+      inclinationDegrees: -24,
+    },
+    {
+      id: "orbit-satellite-horizon-07",
+      archetypeId: "satellite",
+      sector: "horizon",
+      radius: 145,
+      aheadAngleDegrees: 56,
+      inclinationDegrees: 12,
+    },
+    {
+      id: "orbit-cargo-horizon-08",
+      archetypeId: "cargo",
+      sector: "horizon",
+      radius: 136,
+      aheadAngleDegrees: 58,
+      inclinationDegrees: 24,
+    },
+  ]);
+
+const orbitNormalForInclination = (
+  inclinationDegrees: OrbitSpawnInclinationLane,
+): Vector3 =>
+  Object.freeze({
+    x: 0,
+    y: Math.cos(inclinationDegrees * DEGREES_TO_RADIANS),
+    z: Math.sin(inclinationDegrees * DEGREES_TO_RADIANS),
+  });
+
+const BEHAVIOR_SIZE_MULTIPLIERS: Readonly<
+  Record<OrbitSpawnArchetypeId, readonly number[]>
+> = Object.freeze({
+  scrap: Object.freeze([0.42, 0.48, 0.54, 0.6, 0.68, 0.76, 0.86, 0.98, 1.16]),
+  cargo: Object.freeze([0.38, 0.43, 0.48, 0.54, 0.6, 0.66, 0.73, 0.9, 1.1]),
+  satellite: Object.freeze([0.92, 0.32, 0.35, 0.42, 0.5, 0.56]),
+});
+
+const behaviorSizeFor = (
+  blueprint: BehaviorSpawnBlueprint,
+  slotIndex: number,
+): Readonly<{
+  sizeClass: OrbitBehaviorSizeClass;
+  sizeMultiplier: number;
+}> => {
+  const archetypeIndex =
+    BEHAVIOR_SPAWN_BLUEPRINTS.slice(0, slotIndex + 1).filter(
+      (candidate) => candidate.archetypeId === blueprint.archetypeId,
+    ).length - 1;
+  const sizeMultiplier =
+    BEHAVIOR_SIZE_MULTIPLIERS[blueprint.archetypeId][archetypeIndex];
+  if (sizeMultiplier === undefined) {
+    throw new Error(
+      `Missing ${blueprint.archetypeId} size multiplier at ${archetypeIndex}`,
+    );
+  }
+  const sizeClass: OrbitBehaviorSizeClass =
+    blueprint.archetypeId === "scrap"
+      ? "small"
+      : blueprint.archetypeId === "cargo"
+        ? archetypeIndex < 7
+          ? "small"
+          : "medium"
+        : blueprint.id === "heavy-satellite-3d"
+          ? "large"
+          : archetypeIndex <= 2
+            ? "small"
+            : "medium";
+  return Object.freeze({ sizeClass, sizeMultiplier });
+};
+
+const behaviorRecipeFromBlueprint = (
+  blueprint: BehaviorSpawnBlueprint,
+  slotIndex: number,
+): OrbitBehaviorSpawnRecipe => {
+  const archetype = ORBIT_SPAWN_ARCHETYPES[blueprint.archetypeId];
+  const angleRadians = blueprint.aheadAngleDegrees * DEGREES_TO_RADIANS;
+  const size = behaviorSizeFor(blueprint, slotIndex);
+  return Object.freeze({
+    id: blueprint.id,
+    slotId: `behavior-slot-${String(slotIndex + 1).padStart(2, "0")}`,
+    archetypeId: archetype.id,
+    label: archetype.label,
+    shortLabel: archetype.shortLabel,
+    interaction: archetype.interaction,
+    mass: archetype.mass,
+    resourceYield: archetype.resourceYield,
+    respawnDelaySeconds: archetype.respawnDelaySeconds,
+    visualKind: archetype.visualKind,
+    scaleId: archetype.scaleId,
+    color: archetype.fallbackColor,
+    sizeClass: size.sizeClass,
+    sizeMultiplier: size.sizeMultiplier,
+    sector: blueprint.sector,
+    radius: blueprint.radius,
+    aheadAngleDegrees: blueprint.aheadAngleDegrees,
+    angleRadians,
+    respawnAheadRadians: angleRadians,
+    inclinationDegrees: blueprint.inclinationDegrees,
+    inclinationLabel: `${blueprint.inclinationDegrees >= 0 ? "+" : ""}${blueprint.inclinationDegrees}°`,
+    orbitNormal: orbitNormalForInclination(blueprint.inclinationDegrees),
+  });
+};
+
+export const ORBIT_BEHAVIOR_SPAWN_RECIPES: readonly OrbitBehaviorSpawnRecipe[] =
+  Object.freeze(
+    BEHAVIOR_SPAWN_BLUEPRINTS.map(behaviorRecipeFromBlueprint),
+  );
+
+const SCREEN_CELL_ANCHORS: Readonly<
+  Record<
+    OrbitSceneryScreenCell,
+    Readonly<{ readonly x: number; readonly y: number }>
+  >
+> = Object.freeze({
+  "upper-left": Object.freeze({ x: 0.18, y: 0.18 }),
+  "upper-center": Object.freeze({ x: 0.5, y: 0.15 }),
+  "upper-right": Object.freeze({ x: 0.82, y: 0.18 }),
+  "mid-left": Object.freeze({ x: 0.12, y: 0.44 }),
+  "mid-right": Object.freeze({ x: 0.88, y: 0.44 }),
+  "lower-left": Object.freeze({ x: 0.2, y: 0.72 }),
+  "lower-center": Object.freeze({ x: 0.5, y: 0.76 }),
+  "lower-right": Object.freeze({ x: 0.8, y: 0.72 }),
+});
+
+const SCENERY_RADIUS_LANES = Object.freeze([
+  128,
+  134,
+  141,
+  149,
+  160,
+  174,
+  190,
+  210,
+] as const);
+const SCENERY_INCLINATION_LANES = Object.freeze([
+  -48,
+  -36,
+  -24,
+  -12,
+  0,
+  12,
+  24,
+  36,
+  48,
+] as const);
+const SCENERY_VISUAL_KINDS = Object.freeze([
+  "scrap",
+  "cargo",
+  "scrap",
+  "satellite",
+  "scrap",
+  "cargo",
+] as const satisfies readonly OrbitSpawnVisualKind[]);
+
+const scenerySizeClassFor = (
+  slotIndex: number,
+): OrbitScenerySizeClass => {
+  const rank = (slotIndex * 3 + 6) % 56;
+  if (rank < 30) return "micro";
+  if (rank < 48) return "small";
+  if (rank < 54) return "medium";
+  return "large";
+};
+
+const sceneryVisualScaleFor = (
+  sizeClass: OrbitScenerySizeClass,
+  roll: number,
+): number => {
+  if (sizeClass === "micro") return 0.14 + roll * 0.14;
+  if (sizeClass === "small") return 0.3 + roll * 0.2;
+  if (sizeClass === "medium") return 0.55 + roll * 0.25;
+  return 0.95 + roll * 0.3;
+};
+
+const createDeterministicRandom = (seed: number): (() => number) => {
+  let state = Number.isFinite(seed) ? Math.trunc(seed) >>> 0 : 0;
+  return () => {
+    state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+    return state / UINT32_RANGE;
+  };
+};
+
+export const DEFAULT_ORBIT_SCENERY_SEED = 0x5452_4153;
+
+/**
+ * Builds the non-interactive scenery pool without Math.random().
+ * The screen cells are stratified (seven slots each); seeded variation only
+ * changes their orbit, scale, and spin within bounded scenery ranges.
+ */
+export const createOrbitScenerySlots = (
+  seed = DEFAULT_ORBIT_SCENERY_SEED,
+): readonly OrbitScenerySlot[] => {
+  const random = createDeterministicRandom(seed);
+  return Object.freeze(
+    Array.from(
+      { length: ORBIT_SPAWN_DENSITY_BUDGET.scenery.poolCapacity },
+      (_, index): OrbitScenerySlot => {
+        const preferredScreenCell =
+          ORBIT_SCENERY_SCREEN_CELLS[
+            index % ORBIT_SCENERY_SCREEN_CELLS.length
+          ] ?? "upper-left";
+        const visualKind =
+          SCENERY_VISUAL_KINDS[
+            Math.floor(random() * SCENERY_VISUAL_KINDS.length)
+          ] ?? "scrap";
+        const orbitRadius =
+          SCENERY_RADIUS_LANES[
+            Math.floor(random() * SCENERY_RADIUS_LANES.length)
+          ] ?? 149;
+        const inclinationDegrees =
+          SCENERY_INCLINATION_LANES[
+            Math.floor(random() * SCENERY_INCLINATION_LANES.length)
+          ] ?? 0;
+        const sizeClass = scenerySizeClassFor(index);
+        const direction = index % 2 === 0 ? 1 : -1;
+        return Object.freeze({
+          id: `orbit-scenery-${String(index + 1).padStart(2, "0")}`,
+          slotIndex: index,
+          visualKind,
+          preferredScreenCell,
+          preferredScreenAnchor: SCREEN_CELL_ANCHORS[preferredScreenCell],
+          initialAheadDegrees: -16 + random() * 88,
+          orbitRadius,
+          inclinationDegrees,
+          angularSpeedRatio: 0.72 + random() * 0.56,
+          sizeClass,
+          visualScale: sceneryVisualScaleFor(sizeClass, random()),
+          spinRadiansPerSecond:
+            direction * (0.08 + random() * 0.42),
+          interactive: false,
+          hasPhysics: false,
+          pickable: false,
+          hasLabel: false,
+        });
+      },
+    ),
+  );
+};
+
+export const ORBIT_SCENERY_SLOTS = createOrbitScenerySlots();

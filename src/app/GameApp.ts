@@ -147,11 +147,15 @@ export class GameApp {
     const requestedScene = new URLSearchParams(window.location.search).get(
       "scene",
     );
-    await this.navigate(
-      requestedScene === "orbit" || requestedScene === "stage"
-        ? requestedScene
-        : "menu",
-    );
+    const initialScreen: ScreenName =
+      requestedScene === "stage"
+        ? "orbit-3d"
+        : requestedScene === "orbit" ||
+            requestedScene === "orbit-3d" ||
+            requestedScene === "orbit-2d"
+          ? requestedScene
+          : "menu";
+    await this.navigate(initialScreen);
     // Let scene setup finish before applying a lower-resolution preset.
     this.applyQuality();
     this.engine.runRenderLoop(() => {
@@ -220,9 +224,21 @@ export class GameApp {
         );
         break;
       }
-      case "stage": {
-        const { Stage01Scene } = await import("../scenes/Stage01Scene");
-        next = await Stage01Scene.create(this.engine, this.canvas, services);
+      case "stage":
+      case "orbit-3d": {
+        const { OrbitHook3DScene } = await import(
+          "../scenes/OrbitHook3DScene"
+        );
+        next = await OrbitHook3DScene.create(
+          this.engine,
+          this.canvas,
+          services,
+        );
+        break;
+      }
+      case "orbit-2d": {
+        const { OrbitHookScene } = await import("../scenes/OrbitHookScene");
+        next = await OrbitHookScene.create(this.engine, this.canvas, services);
         break;
       }
       case "result": {
@@ -257,7 +273,7 @@ export class GameApp {
     const loading = document.createElement("div");
     loading.dataset.loading = "true";
     loading.className = "screen-overlay pause-layer";
-    loading.innerHTML = `<div class="modal"><p class="eyebrow">ORBITAL SYSTEM</p><h1>장면 준비 중</h1><p>${name.toUpperCase()} 모듈과 압축 텍스처를 초기화하고 있습니다.</p></div>`;
+    loading.innerHTML = `<div class="modal"><p class="eyebrow">MUNCH-01 BOOT</p><h1>궤도 계산 중</h1><p>${name.toUpperCase()} 시뮬레이션과 지구 텍스처를 초기화하고 있습니다.</p></div>`;
     this.uiRoot.append(loading);
   }
 
@@ -339,8 +355,8 @@ export class GameApp {
     );
     for (let index = 0; index < steps; index += 1) {
       this.activeScreen.update(stepS);
-      this.activeScreen.scene.render();
     }
+    this.activeScreen.scene.render();
     this.lastFrameAt = performance.now();
   }
 

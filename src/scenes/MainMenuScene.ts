@@ -9,16 +9,16 @@ import { QUALITY_PRESETS, type QualityLevel } from "../settings/GameSettings";
 import {
   addSpaceLighting,
   createEarth,
-  createMoon,
   createStarfield,
   type EarthVisual,
 } from "../celestial/CelestialEnvironment";
-import type { SceneScreen, ScreenServices } from "../app/SceneScreen";
+import type {
+  SceneScreen,
+  ScreenServices,
+} from "../app/SceneScreen";
 
 export class MainMenuScene implements SceneScreen {
   readonly scene: Scene;
-  private readonly earthRoot;
-  private readonly clouds;
   private readonly earth: EarthVisual;
   private elapsedS = 0;
   private readonly disposers: Array<() => void> = [];
@@ -39,11 +39,8 @@ export class MainMenuScene implements SceneScreen {
       textureSize: services.qualityPreset.earthTextureSize,
     });
     this.earth = earth;
-    this.earthRoot = earth.root;
-    this.earthRoot.rotation.y = -0.72;
-    this.clouds = earth.clouds;
-    createMoon(this.scene, new Vector3(-17, 7, 24), 1.35);
-
+    this.earth.root.rotation.y = -0.72;
+    this.earth.setSunDirection(new Vector3(0.08, 0.25, -0.96));
     const camera = new ArcRotateCamera(
       "menu-camera",
       -1.35,
@@ -56,6 +53,7 @@ export class MainMenuScene implements SceneScreen {
     camera.upperRadiusLimit = 30;
     camera.inputs.clear();
     camera.attachControl(canvas, false);
+    this.earth.constrainCamera(camera);
     this.scene.activeCamera = camera;
 
     this.buildUi();
@@ -71,21 +69,37 @@ export class MainMenuScene implements SceneScreen {
 
   update(deltaS: number): void {
     this.elapsedS += deltaS;
-    this.earthRoot.rotation.y += deltaS * 0.018;
-    this.clouds.rotation.y += deltaS * 0.012;
+    this.earth.update(deltaS);
   }
 
   renderText(): Record<string, unknown> {
     return {
       mode: "menu",
-      title: "ORBIT CLUMP",
-      options: ["Stage 1 시작", "실제 궤도 검증"],
+      title: "TRASHTRONAUT: ORBIT EATER",
+      defaultMode: "orbit-3d",
+      options: [
+        {
+          route: "orbit-3d",
+          label: "3D 궤도 모드",
+          primary: true,
+        },
+        {
+          route: "orbit-2d",
+          label: "2D 프로토타입",
+          primary: false,
+        },
+      ],
       settings: this.services.settings,
       renderer: this.services.runtime.renderer,
       visual: {
         earthTexture: {
           format: "KTX2 ETC1S",
           ...this.earth.textureState,
+        },
+        earthSystem: {
+          dayNightShader: true,
+          atmosphere: this.earth.atmosphere.isEnabled(),
+          independentCloudRotation: true,
         },
       },
       coordinateSystem: "Babylon render space: origin at scene center, +Y up",
@@ -102,15 +116,20 @@ export class MainMenuScene implements SceneScreen {
     layer.className = "screen-overlay menu-shell";
     layer.innerHTML = `
       <main class="menu-content">
-        <p class="eyebrow">HAB-01 ORBITAL INCIDENT</p>
-        <h1 class="logo">ORBIT <span>CLUMP</span></h1>
+        <p class="eyebrow">MUNCH-01 / ORBITAL REBOOT</p>
+        <h1 class="logo">TRASH <span>TRONAUT</span></h1>
         <p class="subtitle">
-          안전줄은 끊어졌고, 주변에는 쓰레기가 가득합니다.
-          물총과 고무 오리의 반작용으로 움직여 가장 우스운 구조 신호를 완성하세요.
+          지구는 계속 돌고, 당신도 그렇습니다.
+          근접 추격 시점에서 목표를 걸어 함께 가속한 뒤 원하는 순간 놓아
+          궤도를 이어가세요.
         </p>
         <div class="menu-actions">
-          <button class="primary-button" data-start>Stage 1 시작</button>
-          <button class="secondary-button" data-orbit>실제 궤도 검증</button>
+          <button class="primary-button" data-start data-start-3d>
+            3D 추격 궤도 진입
+          </button>
+          <button class="secondary-button" data-start-2d>
+            2D 프로토타입
+          </button>
         </div>
         <section class="menu-settings" aria-label="게임 설정">
           <label>
@@ -132,24 +151,31 @@ export class MainMenuScene implements SceneScreen {
           </button>
         </section>
         <div class="menu-meta">
-          <span>WASD/QE 회전</span><span>SPACE 추진</span><span>R 역분사</span>
-          <span>V 시점</span><span>우클릭 자유 시점</span><span>F 전체화면</span>
+          <span>마우스 조준</span><span>좌클릭 유지: 걸고 감기</span>
+          <span>좌클릭 놓기: 해제</span><span>우클릭 드래그: 둘러보기</span>
+          <span>V 시점 전환</span><span>C 추격 시점 복귀</span>
+          <span>R 재시작</span>
+          <span>ESC 일시정지</span><span>F 전체화면</span>
           <span>${this.services.runtime.renderer.toUpperCase()} · ${this.services.runtime.compatibility.browser.toUpperCase()}</span>
         </div>
       </main>
     `;
     this.services.uiRoot.append(layer);
-    const start = layer.querySelector<HTMLButtonElement>("[data-start]");
-    const orbit = layer.querySelector<HTMLButtonElement>("[data-orbit]");
+    const start3d =
+      layer.querySelector<HTMLButtonElement>("[data-start-3d]");
+    const start2d =
+      layer.querySelector<HTMLButtonElement>("[data-start-2d]");
     const quality = layer.querySelector<HTMLSelectElement>("[data-quality]");
     const mute = layer.querySelector<HTMLButtonElement>("[data-mute]");
     const voice = layer.querySelector<HTMLButtonElement>("[data-voice]");
-    if (!start || !orbit || !quality || !mute || !voice) {
+    if (!start3d || !start2d || !quality || !mute || !voice) {
       throw new Error("Menu controls were not created");
     }
 
-    const startGame = (): void => void this.services.navigate("stage");
-    const startOrbit = (): void => void this.services.navigate("orbit");
+    const start3dGame = (): void =>
+      void this.services.navigate("orbit-3d");
+    const start2dGame = (): void =>
+      void this.services.navigate("orbit-2d");
     let muted = this.services.settings.muted;
     let voiceEnabled = this.services.settings.voiceEnabled;
     const changeQuality = (): void => {
@@ -173,17 +199,17 @@ export class MainMenuScene implements SceneScreen {
       voice.setAttribute("aria-pressed", String(voiceEnabled));
     };
     const keyboard = (event: KeyboardEvent): void => {
-      if (event.key === "Enter") startGame();
+      if (event.key === "Enter") start3dGame();
     };
-    start.addEventListener("click", startGame);
-    orbit.addEventListener("click", startOrbit);
+    start3d.addEventListener("click", start3dGame);
+    start2d.addEventListener("click", start2dGame);
     quality.addEventListener("change", changeQuality);
     mute.addEventListener("click", toggleMute);
     voice.addEventListener("click", toggleVoice);
     window.addEventListener("keydown", keyboard);
     this.disposers.push(
-      () => start.removeEventListener("click", startGame),
-      () => orbit.removeEventListener("click", startOrbit),
+      () => start3d.removeEventListener("click", start3dGame),
+      () => start2d.removeEventListener("click", start2dGame),
       () => quality.removeEventListener("change", changeQuality),
       () => mute.removeEventListener("click", toggleMute),
       () => voice.removeEventListener("click", toggleVoice),

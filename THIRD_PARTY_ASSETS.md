@@ -52,3 +52,26 @@ https://www.nasa.gov/nasa-brand-center/images-and-media/
 - 패키지: `@babylonjs/ktx2decoder` 9.18.0
 - 라이선스: Apache-2.0
 - 프로젝트: https://github.com/BabylonJS/Babylon.js
+
+## Earth cloud mask
+
+- 런타임 파일: `public/assets/earth/earth-clouds-2048.png`
+- 원본: NASA GSFC Scientific Visualization Studio,
+  *Components of the Water Cycle*의 GEOS-5 구름 프레임
+- 제작/크레딧: NASA/Goddard Space Flight Center Scientific Visualization
+  Studio; William Putman (NASA/GSFC); Cindy Starr (Global Science and
+  Technology, Inc.)
+- 출처: https://svs.gsfc.nasa.gov/3837/
+- 원본 프레임:
+  https://svs.gsfc.nasa.gov/vis/a000000/a003800/a003837/frames/2048x1024_2x1_30p/Clouds/clouds.0350.tif
+- 수정: 원본 TIFF의 알파 채널을 8비트 회색조 PNG로 추출
+- 용도: 실시간 날씨가 아닌 로컬 시각용 전 지구 구름층
+- SHA-256:
+  `7b9037381799f20ac8f62c3d77f27d23d6903a178019c32547f9f7a4902bbad0`
+
+## City coordinates
+
+- 파일: `public/assets/earth/cities.min.json`
+- 구성: 게임 디버그·향후 타깃 API 검증용 주요 도시 34곳
+- 데이터: 공개적으로 알려진 위도·경도 사실값을 프로젝트에서 직접 선별
+- 런타임 지도·도시 API 호출 없음

@@ -1,0 +1,314 @@
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_ORBIT_SCENERY_SEED,
+  ORBIT_BEHAVIOR_SPAWN_RECIPES,
+  ORBIT_SCENERY_SCREEN_CELLS,
+  ORBIT_SCENERY_SLOTS,
+  ORBIT_SPAWN_DENSITY_BUDGET,
+  ORBIT_SPAWN_INCLINATION_LANES,
+  ORBIT_SPAWN_RADIUS_LANES,
+  createOrbitScenerySlots,
+  type OrbitBehaviorSpawnRecipe,
+  type OrbitSpawnSector,
+} from "../../src/gameplay/orbitHook3d/OrbitSpawnDensity";
+import { ORBIT_HOOK_3D_TUNING } from "../../src/gameplay/orbitHook3d/OrbitHookTuning";
+
+const REFERENCE_PLAYER_RADIUS = 145;
+const HOOK_RANGE = 42;
+
+const countBy = <Value extends string>(
+  values: readonly Value[],
+): Readonly<Record<Value, number>> =>
+  values.reduce(
+    (counts, value) => ({
+      ...counts,
+      [value]: (counts[value] ?? 0) + 1,
+    }),
+    {} as Record<Value, number>,
+  );
+
+const chordDistanceFromPlayer = (
+  recipe: OrbitBehaviorSpawnRecipe,
+): number => {
+  const angleRadians = recipe.aheadAngleDegrees * (Math.PI / 180);
+  return Math.sqrt(
+    REFERENCE_PLAYER_RADIUS ** 2 +
+      recipe.radius ** 2 -
+      2 *
+        REFERENCE_PLAYER_RADIUS *
+        recipe.radius *
+        Math.cos(angleRadians),
+  );
+};
+
+describe("orbit spawn-density behavior recipes", () => {
+  it("defines 24 unique active recipes while preserving the original IDs", () => {
+    const ids = ORBIT_BEHAVIOR_SPAWN_RECIPES.map((recipe) => recipe.id);
+    const slotIds = ORBIT_BEHAVIOR_SPAWN_RECIPES.map(
+      (recipe) => recipe.slotId,
+    );
+
+    expect(ORBIT_BEHAVIOR_SPAWN_RECIPES).toHaveLength(24);
+    expect(new Set(ids).size).toBe(24);
+    expect(new Set(slotIds).size).toBe(24);
+    expect(ids).toEqual(
+      expect.arrayContaining([
+        "light-scrap-3d",
+        "equal-cargo-3d",
+        "heavy-satellite-3d",
+      ]),
+    );
+  });
+
+  it("keeps the requested 18 food / 6 anchor composition", () => {
+    const roles = countBy(
+      ORBIT_BEHAVIOR_SPAWN_RECIPES.map(
+        (recipe) => recipe.interaction,
+      ),
+    );
+    const archetypes = countBy(
+      ORBIT_BEHAVIOR_SPAWN_RECIPES.map(
+        (recipe) => recipe.archetypeId,
+      ),
+    );
+
+    expect(roles).toMatchObject({ food: 18, anchor: 6 });
+    expect(archetypes).toMatchObject({
+      scrap: 9,
+      cargo: 9,
+      satellite: 6,
+    });
+    expect(
+      ORBIT_BEHAVIOR_SPAWN_RECIPES.filter(
+        (recipe) => recipe.interaction === "anchor",
+      ).every(
+        (recipe) =>
+          recipe.archetypeId === "satellite" &&
+          recipe.resourceYield === 0,
+      ),
+    ).toBe(true);
+  });
+
+  it("makes small targets common and keeps only one rare large target", () => {
+    const sizes = countBy(
+      ORBIT_BEHAVIOR_SPAWN_RECIPES.map(
+        (recipe) => recipe.sizeClass,
+      ),
+    );
+
+    expect(sizes).toMatchObject({
+      small: 18,
+      medium: 5,
+      large: 1,
+    });
+    expect(
+      ORBIT_BEHAVIOR_SPAWN_RECIPES.filter(
+        (recipe) => recipe.sizeClass === "large",
+      ).map((recipe) => recipe.id),
+    ).toEqual(["heavy-satellite-3d"]);
+
+    for (const recipe of ORBIT_BEHAVIOR_SPAWN_RECIPES) {
+      const diameter =
+        ORBIT_HOOK_3D_TUNING.objectScales[recipe.scaleId]
+          .visualDiameter * recipe.sizeMultiplier;
+      expect(recipe.sizeMultiplier).toBeGreaterThan(0);
+      if (recipe.sizeClass === "small") {
+        expect(diameter).toBeLessThan(5);
+      } else if (recipe.sizeClass === "medium") {
+        expect(diameter).toBeGreaterThanOrEqual(5);
+        expect(diameter).toBeLessThan(10);
+      } else {
+        expect(diameter).toBeGreaterThanOrEqual(10);
+      }
+    }
+  });
+
+  it("stratifies immediate, approach, and horizon choices across every lane", () => {
+    const sectors = countBy(
+      ORBIT_BEHAVIOR_SPAWN_RECIPES.map((recipe) => recipe.sector),
+    );
+    const expectedSectorCounts: Readonly<
+      Record<OrbitSpawnSector, number>
+    > = {
+      hookable: 6,
+      approach: 10,
+      horizon: 8,
+    };
+
+    expect(sectors).toMatchObject(expectedSectorCounts);
+    expect(
+      new Set(
+        ORBIT_BEHAVIOR_SPAWN_RECIPES.map((recipe) => recipe.radius),
+      ),
+    ).toEqual(new Set(ORBIT_SPAWN_RADIUS_LANES));
+    expect(
+      new Set(
+        ORBIT_BEHAVIOR_SPAWN_RECIPES.map(
+          (recipe) => recipe.inclinationDegrees,
+        ),
+      ),
+    ).toEqual(new Set(ORBIT_SPAWN_INCLINATION_LANES));
+
+    for (const recipe of ORBIT_BEHAVIOR_SPAWN_RECIPES) {
+      const expectedAngleRange =
+        recipe.sector === "hookable"
+          ? { min: 5, max: 15 }
+          : recipe.sector === "approach"
+            ? { min: 18, max: 34 }
+            : { min: 38, max: 58 };
+      expect(recipe.aheadAngleDegrees).toBeGreaterThanOrEqual(
+        expectedAngleRange.min,
+      );
+      expect(recipe.aheadAngleDegrees).toBeLessThanOrEqual(
+        expectedAngleRange.max,
+      );
+      expect(recipe.angleRadians).toBeCloseTo(
+        recipe.aheadAngleDegrees * (Math.PI / 180),
+        12,
+      );
+      expect(recipe.respawnAheadRadians).toBe(recipe.angleRadians);
+      expect(Object.isFrozen(recipe)).toBe(true);
+      expect(Object.isFrozen(recipe.orbitNormal)).toBe(true);
+    }
+  });
+
+  it("starts all immediate choices in range and all later sectors outside it", () => {
+    const hookable = ORBIT_BEHAVIOR_SPAWN_RECIPES.filter(
+      (recipe) => recipe.sector === "hookable",
+    );
+    const later = ORBIT_BEHAVIOR_SPAWN_RECIPES.filter(
+      (recipe) => recipe.sector !== "hookable",
+    );
+
+    expect(hookable).toHaveLength(
+      ORBIT_SPAWN_DENSITY_BUDGET.behavior.inHookRange.min,
+    );
+    expect(
+      hookable.every(
+        (recipe) => chordDistanceFromPlayer(recipe) <= HOOK_RANGE,
+      ),
+    ).toBe(true);
+    expect(
+      later.every(
+        (recipe) => chordDistanceFromPlayer(recipe) > HOOK_RANGE,
+      ),
+    ).toBe(true);
+
+    const hookableRoles = countBy(
+      hookable.map((recipe) => recipe.interaction),
+    );
+    expect(hookableRoles.food).toBeGreaterThanOrEqual(
+      ORBIT_SPAWN_DENSITY_BUDGET.behavior.foodInHookRangeMin,
+    );
+    expect(hookableRoles.anchor).toBeGreaterThanOrEqual(
+      ORBIT_SPAWN_DENSITY_BUDGET.behavior.anchorInHookRangeMin,
+    );
+  });
+});
+
+describe("orbit spawn-density scenery and screen budgets", () => {
+  it("defines 56 unique, explicitly non-interactive scenery slots", () => {
+    expect(ORBIT_SCENERY_SLOTS).toHaveLength(56);
+    expect(
+      new Set(ORBIT_SCENERY_SLOTS.map((slot) => slot.id)).size,
+    ).toBe(56);
+    expect(
+      ORBIT_SCENERY_SLOTS.every(
+        (slot) =>
+          slot.interactive === false &&
+          slot.hasPhysics === false &&
+          slot.pickable === false &&
+          slot.hasLabel === false,
+      ),
+    ).toBe(true);
+
+    const cells = countBy(
+      ORBIT_SCENERY_SLOTS.map((slot) => slot.preferredScreenCell),
+    );
+    for (const cell of ORBIT_SCENERY_SCREEN_CELLS) {
+      expect(cells[cell]).toBe(7);
+    }
+  });
+
+  it("rebuilds the same scenery layout for the same seed", () => {
+    const first = createOrbitScenerySlots(DEFAULT_ORBIT_SCENERY_SEED);
+    const second = createOrbitScenerySlots(DEFAULT_ORBIT_SCENERY_SEED);
+    const different = createOrbitScenerySlots(
+      DEFAULT_ORBIT_SCENERY_SEED + 1,
+    );
+
+    expect(first).toEqual(second);
+    expect(first).toEqual(ORBIT_SCENERY_SLOTS);
+    expect(different).not.toEqual(first);
+    expect(first.every((slot) => Object.isFrozen(slot))).toBe(true);
+    expect(Object.isFrozen(first)).toBe(true);
+  });
+
+  it("distributes scenery as many micro/small pieces with rare large silhouettes", () => {
+    const sizes = countBy(
+      ORBIT_SCENERY_SLOTS.map((slot) => slot.sizeClass),
+    );
+    expect(sizes).toMatchObject({
+      micro: 30,
+      small: 18,
+      medium: 6,
+      large: 2,
+    });
+
+    const ranges = {
+      micro: { min: 0.14, max: 0.28 },
+      small: { min: 0.3, max: 0.5 },
+      medium: { min: 0.55, max: 0.8 },
+      large: { min: 0.95, max: 1.25 },
+    } as const;
+    for (const slot of ORBIT_SCENERY_SLOTS) {
+      const range = ranges[slot.sizeClass];
+      expect(slot.visualScale).toBeGreaterThanOrEqual(range.min);
+      expect(slot.visualScale).toBeLessThanOrEqual(range.max);
+    }
+
+    const initialVisiblePool = ORBIT_SCENERY_SLOTS.slice(
+      0,
+      ORBIT_SPAWN_DENSITY_BUDGET.scenery.visible.max,
+    );
+    const initialSizes = countBy(
+      initialVisiblePool.map((slot) => slot.sizeClass),
+    );
+    expect(initialSizes.large).toBe(1);
+    expect(initialSizes.micro + initialSizes.small).toBeGreaterThanOrEqual(
+      26,
+    );
+  });
+
+  it("locks the 32/42/48 screen target and eight-label ceiling", () => {
+    const budget = ORBIT_SPAWN_DENSITY_BUDGET;
+
+    expect(budget.behavior).toMatchObject({
+      activeCount: 24,
+      poolCapacity: 32,
+      reserveCount: 8,
+      foodCount: 18,
+      anchorCount: 6,
+    });
+    expect(budget.scenery.poolCapacity).toBe(56);
+    expect(budget.screen.totalVisible).toEqual({
+      min: 32,
+      target: 42,
+      max: 48,
+    });
+    expect(budget.screen.markerMaximum).toBe(8);
+    expect(budget.screen.labelMaximum).toBe(1);
+    expect(
+      budget.behavior.visible.min + budget.scenery.visible.min,
+    ).toBe(budget.screen.totalVisible.min);
+    expect(
+      budget.behavior.visible.target +
+        budget.scenery.visible.target,
+    ).toBe(budget.screen.totalVisible.target);
+    expect(
+      budget.behavior.visible.max + budget.scenery.visible.max,
+    ).toBe(budget.screen.totalVisible.max);
+    expect(Object.isFrozen(budget)).toBe(true);
+    expect(Object.isFrozen(budget.screen.totalVisible)).toBe(true);
+  });
+});
