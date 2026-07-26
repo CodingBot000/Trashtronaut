@@ -2,12 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_ORBIT_SCENERY_SEED,
   ORBIT_BEHAVIOR_SPAWN_RECIPES,
-  ORBIT_SCENERY_SCREEN_CELLS,
   ORBIT_SCENERY_SLOTS,
   ORBIT_SPAWN_DENSITY_BUDGET,
   ORBIT_SPAWN_INCLINATION_LANES,
   ORBIT_SPAWN_RADIUS_LANES,
+  computeOrbitSceneryWorldState,
   createOrbitScenerySlots,
+  orbitSceneryRebaseNeed,
   type OrbitBehaviorSpawnRecipe,
   type OrbitSpawnSector,
 } from "../../src/gameplay/orbitHook3d/OrbitSpawnDensity";
@@ -222,12 +223,24 @@ describe("orbit spawn-density scenery and screen budgets", () => {
       ),
     ).toBe(true);
 
-    const cells = countBy(
-      ORBIT_SCENERY_SLOTS.map((slot) => slot.preferredScreenCell),
-    );
-    for (const cell of ORBIT_SCENERY_SCREEN_CELLS) {
-      expect(cells[cell]).toBe(7);
-    }
+    expect(
+      ORBIT_SCENERY_SLOTS.every(
+        (slot) =>
+          Math.abs(
+            Math.hypot(
+              slot.orbitNormal.x,
+              slot.orbitNormal.y,
+              slot.orbitNormal.z,
+            ) - 1,
+          ) < 1e-12 &&
+          (slot.orbitDirection === 1 || slot.orbitDirection === -1),
+      ),
+    ).toBe(true);
+    expect(
+      ORBIT_SCENERY_SLOTS.every((slot) =>
+        Object.isFrozen(slot.orbitNormal),
+      ),
+    ).toBe(true);
   });
 
   it("rebuilds the same scenery layout for the same seed", () => {
@@ -280,6 +293,74 @@ describe("orbit spawn-density scenery and screen budgets", () => {
     );
   });
 
+  it("keeps scenery on Earth-centered orbital planes without camera or player input", () => {
+    const gravityMu = ORBIT_HOOK_3D_TUNING.orbit.gravityMu;
+    const slot = ORBIT_SCENERY_SLOTS[0];
+    expect(slot).toBeDefined();
+    if (!slot) return;
+
+    const initial = computeOrbitSceneryWorldState(slot, 0, gravityMu);
+    const later = computeOrbitSceneryWorldState(slot, 12, gravityMu);
+    const repeated = computeOrbitSceneryWorldState(
+      slot,
+      12,
+      gravityMu,
+    );
+    const radius = (value: typeof initial.position): number =>
+      Math.hypot(value.x, value.y, value.z);
+    const planeOffset = (value: typeof initial.position): number =>
+      value.x * slot.orbitNormal.x +
+      value.y * slot.orbitNormal.y +
+      value.z * slot.orbitNormal.z;
+
+    expect(radius(initial.position)).toBeCloseTo(slot.orbitRadius, 10);
+    expect(radius(later.position)).toBeCloseTo(slot.orbitRadius, 10);
+    expect(planeOffset(initial.position)).toBeCloseTo(0, 10);
+    expect(planeOffset(later.position)).toBeCloseTo(0, 10);
+    expect(later.position).toEqual(repeated.position);
+    expect(later.position).not.toEqual(initial.position);
+    expect(later.angularSpeedRadiansPerSecond).toBeCloseTo(
+      slot.orbitDirection *
+        Math.sqrt(gravityMu / slot.orbitRadius ** 3) *
+        slot.angularSpeedRatio,
+      12,
+    );
+  });
+
+  it("stops density rebasing when the player leaves the orbital activity band", () => {
+    const shared = {
+      activityRadiusMin:
+        ORBIT_HOOK_3D_TUNING.orbit.activityRadius.min,
+      activityRadiusMax:
+        ORBIT_HOOK_3D_TUNING.orbit.activityRadius.max,
+      visibleBehaviorTargets: 18,
+      visibleScenery: 8,
+      totalVisibleMinimum:
+        ORBIT_SPAWN_DENSITY_BUDGET.screen.totalVisible.min,
+    };
+
+    expect(
+      orbitSceneryRebaseNeed({
+        ...shared,
+        playerRadius: ORBIT_HOOK_3D_TUNING.orbit.referenceRadius,
+      }),
+    ).toBe(6);
+    expect(
+      orbitSceneryRebaseNeed({
+        ...shared,
+        playerRadius:
+          ORBIT_HOOK_3D_TUNING.orbit.activityRadius.min - 0.01,
+      }),
+    ).toBe(0);
+    expect(
+      orbitSceneryRebaseNeed({
+        ...shared,
+        playerRadius:
+          ORBIT_HOOK_3D_TUNING.orbit.activityRadius.max + 0.01,
+      }),
+    ).toBe(0);
+  });
+
   it("locks the 32/42/48 screen target and eight-label ceiling", () => {
     const budget = ORBIT_SPAWN_DENSITY_BUDGET;
 
@@ -290,7 +371,10 @@ describe("orbit spawn-density scenery and screen budgets", () => {
       foodCount: 18,
       anchorCount: 6,
     });
-    expect(budget.scenery.poolCapacity).toBe(56);
+    expect(budget.scenery).toMatchObject({
+      activeCount: 40,
+      poolCapacity: 56,
+    });
     expect(budget.screen.totalVisible).toEqual({
       min: 32,
       target: 42,

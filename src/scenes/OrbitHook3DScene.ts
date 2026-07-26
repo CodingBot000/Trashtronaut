@@ -106,9 +106,11 @@ import {
   type OrbitTargetReadabilityCandidate,
 } from "../gameplay/orbitHook3d/OrbitTargetReadability";
 import {
+  computeOrbitSceneryWorldState,
   ORBIT_BEHAVIOR_SPAWN_RECIPES,
   ORBIT_SCENERY_SLOTS,
   ORBIT_SPAWN_DENSITY_BUDGET,
+  orbitSceneryRebaseNeed,
   type OrbitBehaviorSizeClass,
   type OrbitScenerySlot,
   type OrbitSpawnSector,
@@ -479,6 +481,10 @@ export class OrbitHook3DScene implements SceneScreen {
   private readonly missileDetonation: Mesh;
   private readonly missileDetonationMaterial: StandardMaterial;
   private readonly hudTelemetry: HTMLElement;
+  private readonly hudHull: HTMLElement;
+  private readonly telemetryPanel: HTMLElement;
+  private readonly telemetryToggle: HTMLButtonElement;
+  private readonly telemetryToggleLabel: HTMLElement;
   private readonly hudStatus: HTMLElement;
   private readonly tensionFill: HTMLElement;
   private readonly tutorial: HTMLElement;
@@ -506,6 +512,7 @@ export class OrbitHook3DScene implements SceneScreen {
   private phase: RunPhase = "ready";
   private paused = false;
   private timeLimitEnabled = true;
+  private telemetryCollapsed = false;
   private pointerHeld = false;
   private pointerInitialized = false;
   private pointerCanvas = { x: 0, y: 0 };
@@ -558,9 +565,11 @@ export class OrbitHook3DScene implements SceneScreen {
   private targetRespawnAtS = new Map<string, number>();
   private targetRespawnCount = new Map<string, number>();
   private sceneryActiveCount =
-    ORBIT_SPAWN_DENSITY_BUDGET.scenery.visible.target;
-  private densityAuditAccumulatorS =
-    Number.POSITIVE_INFINITY;
+    ORBIT_SPAWN_DENSITY_BUDGET.scenery.activeCount;
+  private sceneryPhaseOffsets = new Map<string, number>();
+  private sceneryRebaseCount = 0;
+  private lastSceneryRebaseAtS = Number.NEGATIVE_INFINITY;
+  private densityAuditAccumulatorS = 0;
   private feedbackPulseRemainingS = 0;
   private previousRadial: PhysicsVector3 = { x: 1, y: 0, z: 0 };
   private lapProgress: OrbitLapProgress = createOrbitLapProgress();
@@ -895,6 +904,10 @@ export class OrbitHook3DScene implements SceneScreen {
 
     const ui = this.buildUi();
     this.hudTelemetry = ui.telemetry;
+    this.hudHull = ui.hull;
+    this.telemetryPanel = ui.telemetryPanel;
+    this.telemetryToggle = ui.telemetryToggle;
+    this.telemetryToggleLabel = ui.telemetryToggleLabel;
     this.hudStatus = ui.status;
     this.tensionFill = ui.tension;
     this.tutorial = ui.tutorial;
@@ -911,6 +924,9 @@ export class OrbitHook3DScene implements SceneScreen {
     this.screenshotSave = ui.screenshotSave;
     this.screenshotCancel = ui.screenshotCancel;
     this.missileAlert = ui.missileAlert;
+    this.setTelemetryCollapsed(
+      window.matchMedia("(max-width: 720px)").matches,
+    );
 
     this.syncTimeLimitButton();
     this.bindInputs();
@@ -1273,6 +1289,13 @@ export class OrbitHook3DScene implements SceneScreen {
         renderWidth: this.scene.getEngine().getRenderWidth(),
         renderHeight: this.scene.getEngine().getRenderHeight(),
       },
+      hud: {
+        telemetryCollapsed: this.telemetryCollapsed,
+        hull: {
+          current: this.durability.current,
+          maximum: this.durability.maximum,
+        },
+      },
       screenshot: {
         state: this.screenshotState,
         dialogOpen: !this.screenshotLayer.hidden,
@@ -1518,11 +1541,9 @@ export class OrbitHook3DScene implements SceneScreen {
       },
       density: {
         strategy:
-          "24 physical behavior targets plus a pooled, non-interactive foreground field",
+          "24 physical behavior targets plus pooled, non-interactive Earth-centered orbital scenery",
         guaranteeScope:
-          this.cameraMode === "TACTICAL"
-            ? "tactical overview intentionally hides foreground fill"
-            : "gameplay camera density director",
+          "world-space density director; offscreen slots may be rebased ahead only while the player remains in the orbital activity band",
         auditIntervalS:
           ORBIT_SPAWN_DENSITY_BUDGET.auditIntervalSeconds,
         behavior: {
@@ -1549,13 +1570,30 @@ export class OrbitHook3DScene implements SceneScreen {
           hasPhysics: false,
           pickable: false,
           hasLabels: false,
+          coordinateSpace: "earth-centered-world",
+          cameraRelative: false,
+          rebaseCount: this.sceneryRebaseCount,
+          samples: ORBIT_SCENERY_SLOTS.slice(0, 3).map((slot) => {
+            const visual = this.sceneryVisuals.get(slot.id);
+            return {
+              id: slot.id,
+              enabled: visual?.isEnabled() ?? false,
+              position:
+                visual === undefined
+                  ? null
+                  : this.vectorState({
+                      x: visual.position.x,
+                      y: visual.position.y,
+                      z: visual.position.z,
+                    }),
+            };
+          }),
         },
         screen: {
           totalVisible,
           budget:
             ORBIT_SPAWN_DENSITY_BUDGET.screen.totalVisible,
           meetsMinimum:
-            this.cameraMode === "TACTICAL" ||
             totalVisible >=
               ORBIT_SPAWN_DENSITY_BUDGET.screen.totalVisible.min,
           visibleLabels,
@@ -1886,8 +1924,11 @@ export class OrbitHook3DScene implements SceneScreen {
     this.targetRespawnAtS.clear();
     this.targetRespawnCount.clear();
     this.sceneryActiveCount =
-      ORBIT_SPAWN_DENSITY_BUDGET.scenery.visible.target;
-    this.densityAuditAccumulatorS = Number.POSITIVE_INFINITY;
+      ORBIT_SPAWN_DENSITY_BUDGET.scenery.activeCount;
+    this.sceneryPhaseOffsets.clear();
+    this.sceneryRebaseCount = 0;
+    this.lastSceneryRebaseAtS = Number.NEGATIVE_INFINITY;
+    this.densityAuditAccumulatorS = 0;
     this.feedbackPulseRemainingS = 0;
     this.feedbackPulse.setEnabled(false);
     this.collectedCargoVisuals.forEach((cargo) =>
@@ -2856,84 +2897,104 @@ export class OrbitHook3DScene implements SceneScreen {
 
   private updateSceneryVisuals(deltaS: number): void {
     this.densityAuditAccumulatorS += Math.max(0, deltaS);
-    if (this.cameraMode === "TACTICAL") {
-      this.sceneryActiveCount = 0;
-    } else if (
+    const shouldAudit =
       this.densityAuditAccumulatorS >=
-      ORBIT_SPAWN_DENSITY_BUDGET.auditIntervalSeconds
-    ) {
+      ORBIT_SPAWN_DENSITY_BUDGET.auditIntervalSeconds;
+    let behaviorVisible = 0;
+    if (shouldAudit) {
       this.densityAuditAccumulatorS = 0;
-      const behaviorVisible = this.visibleBehaviorTargetCount();
-      this.sceneryActiveCount = Math.round(
-        clamp(
-          ORBIT_SPAWN_DENSITY_BUDGET.screen.totalVisible.target -
-            behaviorVisible,
-          ORBIT_SPAWN_DENSITY_BUDGET.scenery.visible.min,
-          ORBIT_SPAWN_DENSITY_BUDGET.scenery.visible.max,
-        ),
-      );
+      behaviorVisible = this.visibleBehaviorTargetCount();
     }
-
-    const camera = this.activeCamera();
-    const forward = camera.getForwardRay().direction.normalize();
-    const right = camera.getDirection(Vector3.Right()).normalize();
-    const up = camera.getDirection(Vector3.Up()).normalize();
-    const viewport = this.canvas.getBoundingClientRect();
-    const aspect = Math.max(0.5, viewport.width / Math.max(1, viewport.height));
 
     for (const slot of ORBIT_SCENERY_SLOTS) {
       const visual = this.sceneryVisuals.get(slot.id);
       if (!visual) continue;
-      const active =
-        this.cameraMode !== "TACTICAL" &&
-        slot.slotIndex < this.sceneryActiveCount;
+      const active = slot.slotIndex < this.sceneryActiveCount;
       visual.setEnabled(active);
       if (!active) continue;
 
-      const laneIndex = Math.floor(
-        slot.slotIndex / 8,
+      const worldState = computeOrbitSceneryWorldState(
+        slot,
+        this.visualElapsedS,
+        PHYSICS.gravityMu,
+        this.sceneryPhaseOffsets.get(slot.id) ?? 0,
       );
-      const phase =
-        slot.initialAheadDegrees * DEGREES_TO_RADIANS +
-        laneIndex * 0.91;
-      const drift =
-        this.visualElapsedS * (0.11 + slot.angularSpeedRatio * 0.045);
-      const anchorX = clamp(
-        slot.preferredScreenAnchor.x +
-          Math.cos(phase + drift) * (0.038 + laneIndex * 0.005),
-        0.055,
-        0.945,
-      );
-      const anchorY = clamp(
-        slot.preferredScreenAnchor.y +
-          Math.sin(phase * 1.31 + drift * 0.8) *
-            (0.032 + laneIndex * 0.004),
-        0.055,
-        0.845,
-      );
-      const depth =
-        31 +
-        laneIndex * 3.25 +
-        (slot.orbitRadius - 149) * 0.025;
-      const halfHeight = Math.tan(camera.fov / 2) * depth;
-      const halfWidth = halfHeight * aspect;
-      const screenX = anchorX * 2 - 1;
-      const screenY = 1 - anchorY * 2;
-      visual.position.copyFrom(
-        camera.position
-          .add(forward.scale(depth))
-          .add(right.scale(screenX * halfWidth))
-          .add(up.scale(screenY * halfHeight)),
-      );
+      visual.position.copyFrom(toBabylon(worldState.position));
       visual.rotation.x +=
         deltaS * slot.spinRadiansPerSecond * 0.63;
       visual.rotation.y += deltaS * slot.spinRadiansPerSecond;
       visual.rotation.z +=
         deltaS * slot.spinRadiansPerSecond * 0.37;
-      visual.scaling.setAll(
-        slot.visualScale * (0.86 + depth * 0.0045),
-      );
+      visual.scaling.setAll(slot.visualScale);
     }
+
+    if (shouldAudit) {
+      this.replenishWorldSceneryAhead(behaviorVisible);
+    }
+  }
+
+  private replenishWorldSceneryAhead(
+    visibleBehaviorTargets: number,
+  ): void {
+    if (this.cameraMode === "TACTICAL") return;
+    if (this.visualElapsedS - this.lastSceneryRebaseAtS < 1.25) return;
+
+    const player = this.playerBody();
+    const playerRadius = magnitudeVector3(player.position);
+    const visibleScenery = this.visibleSceneryCount();
+    const missing = orbitSceneryRebaseNeed({
+      playerRadius,
+      activityRadiusMin: TUNING.orbit.activityRadius.min,
+      activityRadiusMax: TUNING.orbit.activityRadius.max,
+      visibleBehaviorTargets,
+      visibleScenery,
+      totalVisibleMinimum:
+        ORBIT_SPAWN_DENSITY_BUDGET.screen.totalVisible.min,
+    });
+    if (missing <= 0) return;
+
+    const candidates = ORBIT_SCENERY_SLOTS.filter((slot) => {
+      if (slot.slotIndex >= this.sceneryActiveCount) return false;
+      const visual = this.sceneryVisuals.get(slot.id);
+      if (!visual?.isEnabled()) return false;
+      const projection = this.projectToScreen({
+        x: visual.position.x,
+        y: visual.position.y,
+        z: visual.position.z,
+      });
+      return !projection.visible || projection.occluded;
+    }).slice(0, missing);
+    if (candidates.length === 0) return;
+
+    const playerOrbitAngle = Math.atan2(
+      -player.position.z,
+      player.position.x,
+    );
+    candidates.forEach((slot, index) => {
+      const desiredAheadDegrees =
+        10 + (index % 8) * 4 + Math.floor(index / 8) * 2;
+      const desiredAngle =
+        playerOrbitAngle +
+        desiredAheadDegrees * DEGREES_TO_RADIANS;
+      const unshifted = computeOrbitSceneryWorldState(
+        slot,
+        this.visualElapsedS,
+        PHYSICS.gravityMu,
+      );
+      const phaseOffset =
+        desiredAngle - unshifted.orbitAngleRadians;
+      this.sceneryPhaseOffsets.set(slot.id, phaseOffset);
+      const rebased = computeOrbitSceneryWorldState(
+        slot,
+        this.visualElapsedS,
+        PHYSICS.gravityMu,
+        phaseOffset,
+      );
+      const visual = this.sceneryVisuals.get(slot.id);
+      visual?.position.copyFrom(toBabylon(rebased.position));
+    });
+    this.sceneryRebaseCount += candidates.length;
+    this.lastSceneryRebaseAtS = this.visualElapsedS;
   }
 
   private focusTargetId(): string | null {
@@ -3596,11 +3657,13 @@ export class OrbitHook3DScene implements SceneScreen {
         : "LOCKED";
     const timerReadout =
       remainingTime === null ? "∞ · DEBUG" : `${remainingTime.toFixed(1)}s`;
+    const hullReadout =
+      `${"◆".repeat(this.durability.current)}` +
+      `${"◇".repeat(this.durability.maximum - this.durability.current)}`;
     this.hudTelemetry.innerHTML = `
       <div><span>${this.stageProfile.displayName}</span><b>${timerReadout}</b></div>
       <div><span>SCRAP</span><b>${this.resources} / ${this.collectionGoal}</b></div>
       <div><span>EXTRACT</span><b>${extractionReadout}${extractionReadout === "LOCKED" ? "" : "s"}</b></div>
-      <div><span>HULL</span><b>${"◆".repeat(this.durability.current)}${"◇".repeat(this.durability.maximum - this.durability.current)}</b></div>
       <div><span>DEFENSE</span><b>${defenseReadout}</b></div>
       <div><span>FLOW</span><b>×${this.flowMultiplier.toFixed(1)}</b></div>
       <div><span>SCORE</span><b>${this.score}</b></div>
@@ -3608,6 +3671,19 @@ export class OrbitHook3DScene implements SceneScreen {
       <div><span>ORBIT / R</span><b>${Math.max(0, progress).toFixed(2)} / ${radius.toFixed(0)}</b></div>
       <div><span>SPEED</span><b>${speed.toFixed(1)} GU/s</b></div>
     `;
+    this.hudHull.innerHTML = `
+      <span>HULL</span>
+      <b>${hullReadout}</b>
+      <small>${this.durability.current}/${this.durability.maximum}</small>
+    `;
+    this.hudHull.classList.toggle(
+      "is-critical",
+      this.durability.current <= 1,
+    );
+    this.hudHull.setAttribute(
+      "aria-label",
+      `선체 내구도 ${this.durability.current}/${this.durability.maximum}`,
+    );
 
     const missileThreatActive =
       this.phase === "running" &&
@@ -3984,6 +4060,10 @@ export class OrbitHook3DScene implements SceneScreen {
 
   private buildUi(): {
     telemetry: HTMLElement;
+    hull: HTMLElement;
+    telemetryPanel: HTMLElement;
+    telemetryToggle: HTMLButtonElement;
+    telemetryToggleLabel: HTMLElement;
     status: HTMLElement;
     tension: HTMLElement;
     tutorial: HTMLElement;
@@ -4029,7 +4109,29 @@ export class OrbitHook3DScene implements SceneScreen {
           aria-label="5분 시간 제한 켜짐. 누르면 디버그 시간 제한 없애기"
         >DEBUG · 시간 제한 ON · 5:00</button>
       </div>
-      <section class="orbit-hook-telemetry" data-telemetry></section>
+      <section class="orbit-hook-telemetry-panel" data-telemetry-panel>
+        <button
+          class="orbit-hook-telemetry-toggle"
+          type="button"
+          data-telemetry-toggle
+          aria-expanded="true"
+          aria-controls="orbit-hook-telemetry-readout"
+        >
+          <span>FLIGHT DATA</span>
+          <b data-telemetry-toggle-label>접기</b>
+        </button>
+        <div
+          id="orbit-hook-telemetry-readout"
+          class="orbit-hook-telemetry"
+          data-telemetry
+        ></div>
+      </section>
+      <div
+        class="orbit-hook-hull"
+        data-hull
+        role="status"
+        aria-label="선체 내구도"
+      ></div>
       <div class="orbit-hook-missile-alert" data-missile-alert hidden>
         <small>EARTH DEFENSE</small>
         <strong>MISSILE LOCK</strong>
@@ -4095,6 +4197,13 @@ export class OrbitHook3DScene implements SceneScreen {
     this.services.uiRoot.append(layer);
 
     const telemetry = layer.querySelector<HTMLElement>("[data-telemetry]");
+    const hull = layer.querySelector<HTMLElement>("[data-hull]");
+    const telemetryPanel =
+      layer.querySelector<HTMLElement>("[data-telemetry-panel]");
+    const telemetryToggle =
+      layer.querySelector<HTMLButtonElement>("[data-telemetry-toggle]");
+    const telemetryToggleLabel =
+      layer.querySelector<HTMLElement>("[data-telemetry-toggle-label]");
     const status = layer.querySelector<HTMLElement>("[data-status]");
     const tension = layer.querySelector<HTMLElement>("[data-tension]");
     const tutorial = layer.querySelector<HTMLElement>("[data-tutorial]");
@@ -4134,6 +4243,10 @@ export class OrbitHook3DScene implements SceneScreen {
 
     if (
       !telemetry ||
+      !hull ||
+      !telemetryPanel ||
+      !telemetryToggle ||
+      !telemetryToggleLabel ||
       !status ||
       !tension ||
       !tutorial ||
@@ -4161,6 +4274,9 @@ export class OrbitHook3DScene implements SceneScreen {
     }
 
     const restartRun = (): void => this.reset();
+    const toggleTelemetry = (): void => {
+      this.setTelemetryCollapsed(!this.telemetryCollapsed);
+    };
     const restoreCamera = (): void => this.resetCamera();
     const cycleCamera = (): void => this.cycleCameraMode();
     const toggleTimeLimit = (): void => this.toggleTimeLimit();
@@ -4183,6 +4299,7 @@ export class OrbitHook3DScene implements SceneScreen {
       }
     };
     restart.addEventListener("click", restartRun);
+    telemetryToggle.addEventListener("click", toggleTelemetry);
     resetCamera.addEventListener("click", restoreCamera);
     cycleView.addEventListener("click", cycleCamera);
     screenshotButton.addEventListener("click", captureScreenshot);
@@ -4195,6 +4312,8 @@ export class OrbitHook3DScene implements SceneScreen {
     modalPrimary.addEventListener("click", primaryAction);
     this.disposers.push(
       () => restart.removeEventListener("click", restartRun),
+      () =>
+        telemetryToggle.removeEventListener("click", toggleTelemetry),
       () => resetCamera.removeEventListener("click", restoreCamera),
       () => cycleView.removeEventListener("click", cycleCamera),
       () =>
@@ -4212,6 +4331,10 @@ export class OrbitHook3DScene implements SceneScreen {
 
     return {
       telemetry,
+      hull,
+      telemetryPanel,
+      telemetryToggle,
+      telemetryToggleLabel,
       status,
       tension,
       tutorial,
@@ -4229,6 +4352,20 @@ export class OrbitHook3DScene implements SceneScreen {
       screenshotCancel,
       missileAlert,
     };
+  }
+
+  private setTelemetryCollapsed(collapsed: boolean): void {
+    this.telemetryCollapsed = collapsed;
+    this.telemetryPanel.classList.toggle("is-collapsed", collapsed);
+    this.telemetryToggle.setAttribute(
+      "aria-expanded",
+      String(!collapsed),
+    );
+    this.telemetryToggle.setAttribute(
+      "aria-label",
+      collapsed ? "비행 정보 패널 펼치기" : "비행 정보 패널 접기",
+    );
+    this.telemetryToggleLabel.textContent = collapsed ? "펼치기" : "접기";
   }
 
   private applyCameraZoomFactor(
@@ -5171,6 +5308,8 @@ export class OrbitHook3DScene implements SceneScreen {
       visual.isPickable = false;
       visual.metadata = {
         orbitScenery: true,
+        coordinateSpace: "earth-centered-world",
+        cameraRelative: false,
         interactive: false,
         hasPhysics: false,
       };

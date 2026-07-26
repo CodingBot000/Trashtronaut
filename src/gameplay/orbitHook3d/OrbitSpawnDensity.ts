@@ -14,15 +14,6 @@ export type OrbitScenerySizeClass =
   | "small"
   | "medium"
   | "large";
-export type OrbitSceneryScreenCell =
-  | "upper-left"
-  | "upper-center"
-  | "upper-right"
-  | "mid-left"
-  | "mid-right"
-  | "lower-left"
-  | "lower-center"
-  | "lower-right";
 
 export interface OrbitSpawnArchetype {
   readonly id: OrbitSpawnArchetypeId;
@@ -67,14 +58,11 @@ export interface OrbitScenerySlot {
   readonly id: string;
   readonly slotIndex: number;
   readonly visualKind: OrbitSpawnVisualKind;
-  readonly preferredScreenCell: OrbitSceneryScreenCell;
-  readonly preferredScreenAnchor: Readonly<{
-    readonly x: number;
-    readonly y: number;
-  }>;
   readonly initialAheadDegrees: number;
   readonly orbitRadius: number;
   readonly inclinationDegrees: number;
+  readonly orbitNormal: Vector3;
+  readonly orbitDirection: 1 | -1;
   readonly angularSpeedRatio: number;
   readonly sizeClass: OrbitScenerySizeClass;
   readonly visualScale: number;
@@ -83,6 +71,21 @@ export interface OrbitScenerySlot {
   readonly hasPhysics: false;
   readonly pickable: false;
   readonly hasLabel: false;
+}
+
+export interface OrbitSceneryWorldState {
+  readonly position: Vector3;
+  readonly orbitAngleRadians: number;
+  readonly angularSpeedRadiansPerSecond: number;
+}
+
+export interface OrbitSceneryRebaseInput {
+  readonly playerRadius: number;
+  readonly activityRadiusMin: number;
+  readonly activityRadiusMax: number;
+  readonly visibleBehaviorTargets: number;
+  readonly visibleScenery: number;
+  readonly totalVisibleMinimum: number;
 }
 
 export interface OrbitVisibleCountBudget {
@@ -109,17 +112,6 @@ export const ORBIT_SPAWN_INCLINATION_LANES = Object.freeze([
 export type OrbitSpawnInclinationLane =
   (typeof ORBIT_SPAWN_INCLINATION_LANES)[number];
 
-export const ORBIT_SCENERY_SCREEN_CELLS = Object.freeze([
-  "upper-left",
-  "upper-center",
-  "upper-right",
-  "mid-left",
-  "mid-right",
-  "lower-left",
-  "lower-center",
-  "lower-right",
-] as const satisfies readonly OrbitSceneryScreenCell[]);
-
 export const ORBIT_SPAWN_DENSITY_BUDGET = Object.freeze({
   auditIntervalSeconds: 0.25,
   emergencyTelegraphSeconds: 0.35,
@@ -143,6 +135,7 @@ export const ORBIT_SPAWN_DENSITY_BUDGET = Object.freeze({
     anchorInHookRangeMin: 1,
   }),
   scenery: Object.freeze({
+    activeCount: 40,
     poolCapacity: 56,
     visible: Object.freeze({
       min: 20,
@@ -413,7 +406,7 @@ const BEHAVIOR_SPAWN_BLUEPRINTS: readonly BehaviorSpawnBlueprint[] =
   ]);
 
 const orbitNormalForInclination = (
-  inclinationDegrees: OrbitSpawnInclinationLane,
+  inclinationDegrees: number,
 ): Vector3 =>
   Object.freeze({
     x: 0,
@@ -500,22 +493,6 @@ export const ORBIT_BEHAVIOR_SPAWN_RECIPES: readonly OrbitBehaviorSpawnRecipe[] =
     BEHAVIOR_SPAWN_BLUEPRINTS.map(behaviorRecipeFromBlueprint),
   );
 
-const SCREEN_CELL_ANCHORS: Readonly<
-  Record<
-    OrbitSceneryScreenCell,
-    Readonly<{ readonly x: number; readonly y: number }>
-  >
-> = Object.freeze({
-  "upper-left": Object.freeze({ x: 0.18, y: 0.18 }),
-  "upper-center": Object.freeze({ x: 0.5, y: 0.15 }),
-  "upper-right": Object.freeze({ x: 0.82, y: 0.18 }),
-  "mid-left": Object.freeze({ x: 0.12, y: 0.44 }),
-  "mid-right": Object.freeze({ x: 0.88, y: 0.44 }),
-  "lower-left": Object.freeze({ x: 0.2, y: 0.72 }),
-  "lower-center": Object.freeze({ x: 0.5, y: 0.76 }),
-  "lower-right": Object.freeze({ x: 0.8, y: 0.72 }),
-});
-
 const SCENERY_RADIUS_LANES = Object.freeze([
   128,
   134,
@@ -577,9 +554,92 @@ const createDeterministicRandom = (seed: number): (() => number) => {
 export const DEFAULT_ORBIT_SCENERY_SEED = 0x5452_4153;
 
 /**
+ * Computes a visual-only scenery object's Earth-centered orbit. The result
+ * depends only on orbital time and slot data; camera and player transforms are
+ * deliberately absent so the object cannot behave like a screen-space layer.
+ */
+export const computeOrbitSceneryWorldState = (
+  slot: OrbitScenerySlot,
+  elapsedSeconds: number,
+  gravityMu: number,
+  phaseOffsetRadians = 0,
+): OrbitSceneryWorldState => {
+  if (!Number.isFinite(elapsedSeconds) || elapsedSeconds < 0) {
+    throw new Error("elapsedSeconds must be finite and non-negative");
+  }
+  if (!Number.isFinite(gravityMu) || gravityMu <= 0) {
+    throw new Error("gravityMu must be finite and positive");
+  }
+  if (!Number.isFinite(phaseOffsetRadians)) {
+    throw new Error("phaseOffsetRadians must be finite");
+  }
+
+  const angularSpeedRadiansPerSecond =
+    slot.orbitDirection *
+    Math.sqrt(gravityMu / slot.orbitRadius ** 3) *
+    slot.angularSpeedRatio;
+  const orbitAngleRadians =
+    slot.initialAheadDegrees * DEGREES_TO_RADIANS +
+    angularSpeedRadiansPerSecond * elapsedSeconds +
+    phaseOffsetRadians;
+  const tangent = {
+    x: 0,
+    y: slot.orbitNormal.z,
+    z: -slot.orbitNormal.y,
+  };
+  const radialWeight = Math.cos(orbitAngleRadians) * slot.orbitRadius;
+  const tangentWeight = Math.sin(orbitAngleRadians) * slot.orbitRadius;
+
+  return {
+    position: {
+      x: radialWeight,
+      y: tangent.y * tangentWeight,
+      z: tangent.z * tangentWeight,
+    },
+    orbitAngleRadians,
+    angularSpeedRadiansPerSecond,
+  };
+};
+
+/**
+ * Returns how many offscreen world slots may be moved into an upcoming orbit
+ * sector. Once the player leaves the activity band, replenishment is disabled
+ * so scenery remains near Earth instead of following the player into danger.
+ */
+export const orbitSceneryRebaseNeed = (
+  input: OrbitSceneryRebaseInput,
+): number => {
+  const values = [
+    input.playerRadius,
+    input.activityRadiusMin,
+    input.activityRadiusMax,
+    input.visibleBehaviorTargets,
+    input.visibleScenery,
+    input.totalVisibleMinimum,
+  ];
+  if (values.some((value) => !Number.isFinite(value))) {
+    throw new Error("scenery rebase inputs must be finite");
+  }
+  if (
+    input.playerRadius < input.activityRadiusMin ||
+    input.playerRadius > input.activityRadiusMax
+  ) {
+    return 0;
+  }
+  return Math.max(
+    0,
+    Math.ceil(
+      input.totalVisibleMinimum -
+        input.visibleBehaviorTargets -
+        input.visibleScenery,
+    ),
+  );
+};
+
+/**
  * Builds the non-interactive scenery pool without Math.random().
- * The screen cells are stratified (seven slots each); seeded variation only
- * changes their orbit, scale, and spin within bounded scenery ranges.
+ * Every slot owns an Earth-centered orbit. Seeded variation changes its orbit,
+ * scale, and spin without introducing camera-relative placement.
  */
 export const createOrbitScenerySlots = (
   seed = DEFAULT_ORBIT_SCENERY_SEED,
@@ -589,10 +649,6 @@ export const createOrbitScenerySlots = (
     Array.from(
       { length: ORBIT_SPAWN_DENSITY_BUDGET.scenery.poolCapacity },
       (_, index): OrbitScenerySlot => {
-        const preferredScreenCell =
-          ORBIT_SCENERY_SCREEN_CELLS[
-            index % ORBIT_SCENERY_SCREEN_CELLS.length
-          ] ?? "upper-left";
         const visualKind =
           SCENERY_VISUAL_KINDS[
             Math.floor(random() * SCENERY_VISUAL_KINDS.length)
@@ -611,11 +667,11 @@ export const createOrbitScenerySlots = (
           id: `orbit-scenery-${String(index + 1).padStart(2, "0")}`,
           slotIndex: index,
           visualKind,
-          preferredScreenCell,
-          preferredScreenAnchor: SCREEN_CELL_ANCHORS[preferredScreenCell],
           initialAheadDegrees: -16 + random() * 88,
           orbitRadius,
           inclinationDegrees,
+          orbitNormal: orbitNormalForInclination(inclinationDegrees),
+          orbitDirection: direction,
           angularSpeedRatio: 0.72 + random() * 0.56,
           sizeClass,
           visualScale: sceneryVisualScaleFor(sizeClass, random()),
