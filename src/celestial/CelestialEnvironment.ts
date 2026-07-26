@@ -98,10 +98,11 @@ export const createStarfield = (
   scene: Scene,
   radius = 120,
   count = 480,
+  starDiameter = 0.1,
 ): Mesh => {
   const source = MeshBuilder.CreateSphere(
     "star-source",
-    { diameter: 0.1, segments: 3 },
+    { diameter: starDiameter, segments: 3 },
     scene,
   );
   const particles = new SolidParticleSystem("starfield", scene, {

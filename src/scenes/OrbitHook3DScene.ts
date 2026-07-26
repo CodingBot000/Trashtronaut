@@ -23,9 +23,12 @@ import {
   addSpaceLighting,
   createEarth,
   createMoon,
-  createStarfield,
   type EarthVisual,
 } from "../celestial/CelestialEnvironment";
+import {
+  createSpaceBackdrop,
+  type SpaceBackdrop,
+} from "../celestial/SpaceBackdrop";
 import {
   computeMoonSceneryState,
   MOON_SCENERY_ORBIT_NORMAL,
@@ -143,6 +146,7 @@ const DISPLAY_TENSION_MAX = 36;
 const DANGER_GRACE_SECONDS = 4.5;
 const TAU = Math.PI * 2;
 const DEGREES_TO_RADIANS = Math.PI / 180;
+const ORBIT_SUN_DIRECTION = new Vector3(0.7, 0.22, -0.68).normalize();
 
 const CAMERA_DEFAULT = {
   alpha: -1.2,
@@ -439,6 +443,7 @@ export class OrbitHook3DScene implements SceneScreen {
   readonly scene: Scene;
 
   private readonly earth: EarthVisual;
+  private readonly spaceBackdrop: SpaceBackdrop;
   private readonly moon: Mesh;
   private readonly moonSpinAxis = toBabylon(MOON_SCENERY_ORBIT_NORMAL);
   private readonly tacticalCamera: ArcRotateCamera;
@@ -581,12 +586,23 @@ export class OrbitHook3DScene implements SceneScreen {
   ) {
     this.scene = new Scene(engine);
     this.scene.clearColor = new Color4(0.0015, 0.004, 0.014, 1);
-    createStarfield(
+    this.spaceBackdrop = createSpaceBackdrop(
       this.scene,
-      1500,
-      Math.max(420, services.qualityPreset.starCount),
+      {
+        radius: 1750,
+        starCount: services.qualityPreset.starCount,
+        nebulaStrength:
+          services.qualityPreset.level === "high"
+            ? 0.82
+            : services.qualityPreset.level === "medium"
+              ? 0.7
+              : 0.52,
+        sunDirection: ORBIT_SUN_DIRECTION,
+        earthRadius: PHYSICS.earthRadius,
+      },
     );
-    addSpaceLighting(this.scene);
+    const sunlight = addSpaceLighting(this.scene);
+    sunlight.direction.copyFrom(ORBIT_SUN_DIRECTION.scale(-1));
 
     const glow = new GlowLayer("orbit-hook-3d-glow", this.scene, {
       blurKernelSize: services.qualityPreset.bloomKernelSize,
@@ -599,7 +615,7 @@ export class OrbitHook3DScene implements SceneScreen {
       name: "orbit-hook-3d-earth",
       textureSize: services.qualityPreset.earthTextureSize,
     });
-    this.earth.setSunDirection(new Vector3(0.7, 0.22, -0.68));
+    this.earth.setSunDirection(ORBIT_SUN_DIRECTION);
     this.moon = createMoon(
       this.scene,
       toBabylon(this.moonSceneryState.position),
@@ -1029,6 +1045,7 @@ export class OrbitHook3DScene implements SceneScreen {
       PHYSICS.gravityMu,
     );
     const activeCamera = this.activeCamera();
+    const backdrop = this.spaceBackdrop.snapshot();
     const activeTarget =
       this.cameraMode === "TACTICAL"
         ? this.tacticalCamera.target
@@ -1147,6 +1164,23 @@ export class OrbitHook3DScene implements SceneScreen {
         earthRadius: PHYSICS.earthRadius,
         referenceOrbitRadius: PHYSICS.orbitRadius,
         referenceOrbitPeriodS: PHYSICS.orbitPeriodSeconds,
+      },
+      background: {
+        referenceFrame:
+          "world-direction locked celestial sphere, camera-centred translation",
+        seamless360: true,
+        animated: false,
+        parallax: false,
+        sunDirection: this.vectorState({
+          x: this.spaceBackdrop.sunDirection.x,
+          y: this.spaceBackdrop.sunDirection.y,
+          z: this.spaceBackdrop.sunDirection.z,
+        }),
+        earthOccludesSun: backdrop.earthOccludesSun,
+        sunViewAlignment: round(backdrop.sunViewAlignment, 4),
+        sunFacingFactor: round(backdrop.sunFacingFactor, 4),
+        starVisibility: round(backdrop.starVisibility, 4),
+        nebulaExposure: round(backdrop.nebulaExposure, 4),
       },
       camera: {
         type:
@@ -1765,6 +1799,7 @@ export class OrbitHook3DScene implements SceneScreen {
     this.disposers.forEach((dispose) => dispose());
     this.canvas.classList.remove("is-orbit-hook");
     this.services.audio.setThruster(false);
+    this.spaceBackdrop.dispose();
     this.earth.dispose();
     this.scene.dispose();
   }
@@ -2768,6 +2803,7 @@ export class OrbitHook3DScene implements SceneScreen {
       this.trajectoryAccumulatorS = 0;
       this.updateTrajectoryVisual();
     }
+    this.spaceBackdrop.update(this.activeCamera());
   }
 
   private orientPlayer(): void {
