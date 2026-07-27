@@ -54,8 +54,23 @@ describe("P0.5 3D orbit tuning", () => {
 
     expect(hook.maxRange).toBe(42);
     expect(hook.flightSpeed).toBe(210);
-    expect(hook.reelSpeed).toBe(12);
-    expect(hook.reelSpeedRange).toEqual({ min: 10, max: 15 });
+    expect(hook.reelSpeed).toBe(24);
+    expect(hook.reelSpeedRange).toEqual({ min: 20, max: 30 });
+    expect(hook.foodPullAcceleration).toBe(36);
+    expect(hook.foodPullAccelerationRange).toEqual({
+      min: 28,
+      max: 44,
+    });
+    expect(hook.foodPullMaximumClosingSpeed).toBe(28);
+    expect(hook.foodPullMaximumClosingSpeedRange).toEqual({
+      min: 22,
+      max: 34,
+    });
+    expect(hook.foodImpactRelativeVelocityRetention).toBe(0.2);
+    expect(hook.foodImpactRelativeVelocityRetentionRange).toEqual({
+      min: 0.15,
+      max: 0.35,
+    });
     expect(hook.stiffness).toBe(4);
     expect(hook.damping).toBe(1.2);
     expect(hook.foodTangentialCaptureTimeConstantSeconds).toBe(0.4);

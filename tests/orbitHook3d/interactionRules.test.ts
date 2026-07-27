@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  accelerateOrbitBodyTowardTarget,
   applyDurabilityDamage,
   attachHook,
   collectOrbitBody,
@@ -204,6 +205,39 @@ describe("orbit body collection", () => {
     expect(collected.bodies).toHaveLength(1);
   });
 
+  it("loses relative launch speed on a damped intake impact", () => {
+    const collector = body("player", 1, [0, 0, 0], [20, 10, 0]);
+    const item = body("cargo", 1, [1, 0, 0], [0, 10, 0]);
+    const collected = collectOrbitBody(
+      createOrbitSimulation([collector, item]),
+      collector.id,
+      item.id,
+      {
+        velocityMode: "damped-relative-impact",
+        impactRelativeVelocityRetention: 0.72,
+      },
+    );
+
+    expect(collected.bodies[0]?.velocity.x).toBeCloseTo(7.2, 12);
+    expect(collected.bodies[0]?.velocity.y).toBeCloseTo(10, 12);
+    expect(collected.bodies[0]?.velocity.z).toBeCloseTo(0, 12);
+    expect(collected.bodies[0]?.mass).toBe(2);
+  });
+
+  it("rejects an invalid damped-impact retention", () => {
+    const initial = createOrbitSimulation([
+      body("player", 1, [0, 0, 0], [1, 0, 0]),
+      body("cargo", 1, [1, 0, 0], [0, 0, 0]),
+    ]);
+
+    expect(() =>
+      collectOrbitBody(initial, "player", "cargo", {
+        velocityMode: "damped-relative-impact",
+        impactRelativeVelocityRetention: 1.1,
+      }),
+    ).toThrow(/between 0 and 1/);
+  });
+
   it("keeps an unrelated valid hook", () => {
     const initial = attachHook(
       createOrbitSimulation([
@@ -233,6 +267,42 @@ describe("orbit body collection", () => {
     expect(() => collectOrbitBody(initial, "player", "missing")).toThrow(
       /does not exist/,
     );
+  });
+});
+
+describe("orbit grapple pull acceleration", () => {
+  it("accelerates toward the target and caps relative closing speed", () => {
+    const initial = createOrbitSimulation([
+      body("player", 1, [0, 0, 0], [0, 0, 0]),
+      body("cargo", 0.25, [10, 0, 0], [0, 0, 0]),
+    ]);
+    const accelerated = accelerateOrbitBodyTowardTarget(
+      initial,
+      "player",
+      "cargo",
+      0.25,
+      36,
+      6,
+    );
+    const capped = accelerateOrbitBodyTowardTarget(
+      accelerated,
+      "player",
+      "cargo",
+      0.25,
+      36,
+      6,
+    );
+
+    expect(accelerated.bodies[0]?.velocity).toEqual({
+      x: 6,
+      y: 0,
+      z: 0,
+    });
+    expect(capped.bodies[0]?.velocity).toEqual({
+      x: 6,
+      y: 0,
+      z: 0,
+    });
   });
 });
 

@@ -37,6 +37,7 @@ import {
 } from "../celestial/MoonSceneryOrbit";
 import {
   addVector3,
+  accelerateOrbitBodyTowardTarget,
   activateOrbitStageBossEarly,
   advanceMilitarySatelliteState,
   advanceOrbitAssembly,
@@ -1763,6 +1764,27 @@ export class OrbitHook3DScene implements SceneScreen {
     deltaSeconds: number,
     nitrogenBurnSeconds: number,
   ): void {
+    const grappleTargetId = this.simulation.hook?.bodyBId ?? null;
+    const grappleTargetDefinition =
+      grappleTargetId === null
+        ? undefined
+        : TARGET_BY_ID.get(grappleTargetId);
+    if (
+      nitrogenBurnSeconds <= 0 &&
+      this.pointerHeld &&
+      this.grappleState === "latched" &&
+      grappleTargetId !== null &&
+      grappleTargetDefinition?.interaction !== "anchor"
+    ) {
+      this.simulation = accelerateOrbitBodyTowardTarget(
+        this.simulation,
+        PLAYER_ID,
+        grappleTargetId,
+        deltaSeconds,
+        TUNING.hook.foodPullAcceleration,
+        TUNING.hook.foodPullMaximumClosingSpeed,
+      );
+    }
     const burnSeconds = Math.min(deltaSeconds, nitrogenBurnSeconds);
     if (burnSeconds > 0) {
       this.simulation = stepOrbitSimulation(
@@ -2956,6 +2978,18 @@ export class OrbitHook3DScene implements SceneScreen {
           this.accumulatedHookImpulse,
           3,
         ),
+        foodPullDrive: {
+          active:
+            this.grappleState === "latched" &&
+            this.pointerHeld &&
+            grappleTargetDefinition?.interaction !== "anchor",
+          acceleration: TUNING.hook.foodPullAcceleration,
+          maximumClosingSpeed:
+            TUNING.hook.foodPullMaximumClosingSpeed,
+          reelSpeed: round(this.effectiveReelSpeed(), 3),
+          impactRelativeVelocityRetention:
+            TUNING.hook.foodImpactRelativeVelocityRetention,
+        },
         lastTransition: this.lastTransition,
         lastRelease: this.lastRelease
           ? {
@@ -3989,7 +4023,11 @@ export class OrbitHook3DScene implements SceneScreen {
       this.simulation,
       PLAYER_ID,
       definition.id,
-      { velocityMode: "preserve-collector-velocity" },
+      {
+        velocityMode: "damped-relative-impact",
+        impactRelativeVelocityRetention:
+          TUNING.hook.foodImpactRelativeVelocityRetention,
+      },
     );
     const playerAfter = this.playerBody();
     const isDriftRescueTarget =
@@ -6080,9 +6118,25 @@ export class OrbitHook3DScene implements SceneScreen {
 
   private updateTrailVisual(deltaS: number): void {
     if (this.phase !== "running" || this.paused) return;
+    const targetId = this.simulation.hook?.bodyBId ?? null;
+    const target =
+      targetId === null ? undefined : TARGET_BY_ID.get(targetId);
+    const pullDriveActive =
+      this.grappleState === "latched" &&
+      this.pointerHeld &&
+      target?.interaction !== "anchor";
+    const speed = magnitudeVector3(this.playerBody().velocity);
+    this.trailLine.alpha = pullDriveActive
+      ? 0.9
+      : this.feedbackPulseRemainingS > 0
+        ? 0.62
+        : speed > TUNING.orbit.circularSpeed * 1.5
+          ? 0.5
+          : 0.34;
     this.trailSampleAccumulatorS += deltaS;
-    if (this.trailSampleAccumulatorS < 0.075) return;
-    this.trailSampleAccumulatorS %= 0.075;
+    const sampleIntervalS = pullDriveActive ? 0.035 : 0.075;
+    if (this.trailSampleAccumulatorS < sampleIntervalS) return;
+    this.trailSampleAccumulatorS %= sampleIntervalS;
     this.trail.shift();
     this.trail.push(toBabylon(this.playerBody().position));
     this.trailLine = MeshBuilder.CreateLines(
@@ -6538,8 +6592,8 @@ export class OrbitHook3DScene implements SceneScreen {
       `;
     } else if (this.grappleState === "latched") {
       this.hudStatus.innerHTML = `
-        <strong>${target?.label ?? "먹이"} 흡입 · 장력 ${this.currentTension.toFixed(0)}</strong>
-        <span>계속 누르면 분쇄기 반경에서 운동량을 합쳐 흡수합니다.</span>
+        <strong>GRAPPLE DRIVE · ${target?.label ?? "먹이"} 돌진 · ${magnitudeVector3(this.playerBody().velocity).toFixed(1)} GU/s</strong>
+        <span>계속 누르면 빠르게 가속하고, 분쇄기 충돌 순간 돌진 속도를 잃으며 흡수합니다.</span>
       `;
     } else if (
       this.bossStageEnabled &&

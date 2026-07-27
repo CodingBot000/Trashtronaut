@@ -79,6 +79,7 @@ export {
   type TargetReachabilityKind,
 } from "./OrbitDriftSoftlock";
 export {
+  accelerateOrbitBodyTowardTarget,
   applyDurabilityDamage,
   collectOrbitBody,
   computeCollisionApproach,

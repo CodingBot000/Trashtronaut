@@ -73,15 +73,23 @@ export interface CreateDurabilityOptions {
 
 export type CollectionVelocityMode =
   | "conserve-linear-momentum"
-  | "preserve-collector-velocity";
+  | "preserve-collector-velocity"
+  | "damped-relative-impact";
 
 export interface CollectOrbitBodyOptions {
   /**
    * Physical merges conserve total linear momentum. Arcade consumption can
-   * instead preserve the collector's exact pre-consumption velocity so a
-   * successful grapple does not erase its earned slingshot.
+   * instead preserve the collector's exact pre-consumption velocity, or damp
+   * the merged velocity relative to the collected item's orbital motion so
+   * the intake reads as a heavy collision without erasing the orbit baseline.
    */
   readonly velocityMode?: CollectionVelocityMode;
+  /**
+   * Portion of the post-merge velocity relative to the item that survives a
+   * damped impact. Zero matches the item's velocity; one is an ordinary
+   * momentum-conserving merge.
+   */
+  readonly impactRelativeVelocityRetention?: number;
 }
 
 const requireBodyId = (id: string, label: string): string => {
@@ -101,6 +109,13 @@ const requireNonNegativeFinite = (value: number, label: string): number => {
 const requirePositiveFinite = (value: number, label: string): number => {
   if (!Number.isFinite(value) || value <= 0) {
     throw new Error(`${label} must be a positive finite number`);
+  }
+  return value;
+};
+
+const requireUnitInterval = (value: number, label: string): number => {
+  if (!Number.isFinite(value) || value < 0 || value > 1) {
+    throw new Error(`${label} must be a finite number between 0 and 1`);
   }
   return value;
 };
@@ -269,6 +284,74 @@ const hookReferencesBody = (
   hook !== null && (hook.bodyAId === bodyId || hook.bodyBId === bodyId);
 
 /**
+ * Adds an arcade grapple-drive velocity change to one body, aimed directly
+ * at a target. The acceleration is capped by their relative closing speed,
+ * which keeps long pulls forceful without allowing runaway contact speeds.
+ */
+export const accelerateOrbitBodyTowardTarget = (
+  state: OrbitSimulationState,
+  movingBodyId: string,
+  targetBodyId: string,
+  deltaSeconds: number,
+  accelerationMagnitude: number,
+  maximumClosingSpeed: number,
+): OrbitSimulationState => {
+  if (movingBodyId === targetBodyId) {
+    throw new Error("A body cannot accelerate toward itself");
+  }
+  requireNonNegativeFinite(deltaSeconds, "grapple drive deltaSeconds");
+  requireNonNegativeFinite(
+    accelerationMagnitude,
+    "grapple drive accelerationMagnitude",
+  );
+  requireNonNegativeFinite(
+    maximumClosingSpeed,
+    "grapple drive maximumClosingSpeed",
+  );
+  const movingBody = bodyById(state, movingBodyId, "movingBodyId");
+  const targetBody = bodyById(state, targetBodyId, "targetBodyId");
+  const offset = subtractVector3(
+    targetBody.position,
+    movingBody.position,
+  );
+  const distance = magnitudeVector3(offset);
+  if (
+    deltaSeconds === 0 ||
+    accelerationMagnitude === 0 ||
+    maximumClosingSpeed === 0 ||
+    distance <= COLLISION_EPSILON
+  ) {
+    return state;
+  }
+
+  const direction = scaleVector3(offset, 1 / distance);
+  const closingSpeed = dotVector3(
+    subtractVector3(movingBody.velocity, targetBody.velocity),
+    direction,
+  );
+  const deltaSpeed = Math.min(
+    accelerationMagnitude * deltaSeconds,
+    Math.max(0, maximumClosingSpeed - closingSpeed),
+  );
+  if (deltaSpeed <= 0) return state;
+
+  return {
+    ...state,
+    bodies: state.bodies.map((body) =>
+      body.id === movingBodyId
+        ? {
+            ...body,
+            velocity: addVector3(
+              body.velocity,
+              scaleVector3(direction, deltaSpeed),
+            ),
+          }
+        : body,
+    ),
+  };
+};
+
+/**
  * Absorbs one orbit body into another.
  *
  * By default the collector keeps its position, gains the item's mass, and
@@ -295,16 +378,28 @@ export const collectOrbitBody = (
 
   const velocityMode =
     options.velocityMode ?? "conserve-linear-momentum";
+  const momentumVelocity = scaleVector3(
+    addVector3(
+      scaleVector3(collector.velocity, collector.mass),
+      scaleVector3(item.velocity, item.mass),
+    ),
+    1 / combinedMass,
+  );
   const combinedVelocity =
     velocityMode === "preserve-collector-velocity"
       ? { ...collector.velocity }
-      : scaleVector3(
-          addVector3(
-            scaleVector3(collector.velocity, collector.mass),
-            scaleVector3(item.velocity, item.mass),
-          ),
-          1 / combinedMass,
-        );
+      : velocityMode === "damped-relative-impact"
+        ? addVector3(
+            item.velocity,
+            scaleVector3(
+              subtractVector3(momentumVelocity, item.velocity),
+              requireUnitInterval(
+                options.impactRelativeVelocityRetention ?? 0.75,
+                "impactRelativeVelocityRetention",
+              ),
+            ),
+          )
+        : momentumVelocity;
   if (!isFiniteVector3(combinedVelocity)) {
     throw new Error("Collection produced a non-finite velocity");
   }

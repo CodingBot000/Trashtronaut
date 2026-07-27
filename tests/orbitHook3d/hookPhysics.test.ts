@@ -283,7 +283,10 @@ describe("3D two-body hook", () => {
         throw new Error("Expected both rhythm-test bodies");
       }
 
-      expect(state.hook?.length).toBeCloseTo(14, 8);
+      expect(state.hook?.length).toBeCloseTo(
+        Math.max(5, 20 - hookTuning.reelSpeed * 0.5),
+        8,
+      );
       expect(magnitudeVector3(pulledPlayer.velocity)).toBeGreaterThan(
         minimumPlayerSpeed,
       );

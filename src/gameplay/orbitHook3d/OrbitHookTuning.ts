@@ -35,6 +35,12 @@ export interface HookTuning {
   readonly targetFlightTimeSeconds: NumericRange;
   readonly reelSpeed: number;
   readonly reelSpeedRange: NumericRange;
+  readonly foodPullAcceleration: number;
+  readonly foodPullAccelerationRange: NumericRange;
+  readonly foodPullMaximumClosingSpeed: number;
+  readonly foodPullMaximumClosingSpeedRange: NumericRange;
+  readonly foodImpactRelativeVelocityRetention: number;
+  readonly foodImpactRelativeVelocityRetentionRange: NumericRange;
   readonly minimumRopeLength: number;
   readonly minimumRopeLengthRange: NumericRange;
   readonly missReturnSeconds: number;
@@ -261,8 +267,14 @@ const HOOK: HookTuning = Object.freeze({
     HOOK_FLIGHT_SPEED,
   ),
   targetFlightTimeSeconds: createNumericRange(0.15, 0.25),
-  reelSpeed: 12,
-  reelSpeedRange: createNumericRange(10, 15),
+  reelSpeed: 24,
+  reelSpeedRange: createNumericRange(20, 30),
+  foodPullAcceleration: 36,
+  foodPullAccelerationRange: createNumericRange(28, 44),
+  foodPullMaximumClosingSpeed: 28,
+  foodPullMaximumClosingSpeedRange: createNumericRange(22, 34),
+  foodImpactRelativeVelocityRetention: 0.2,
+  foodImpactRelativeVelocityRetentionRange: createNumericRange(0.15, 0.35),
   minimumRopeLength: 5.5,
   minimumRopeLengthRange: createNumericRange(3, 8),
   missReturnSeconds: 0.35,
