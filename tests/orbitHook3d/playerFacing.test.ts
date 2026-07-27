@@ -28,6 +28,7 @@ describe("3D orbit player facing", () => {
     const facing = resolveOrbitPlayerFacingState(
       initial,
       { x: 145, y: 0, z: 0 },
+      { x: 0, y: 0, z: -8 },
       {
         id: "food-01",
         position: { x: 120, y: 30, z: -20 },
@@ -50,6 +51,7 @@ describe("3D orbit player facing", () => {
     const first = resolveOrbitPlayerFacingState(
       initial,
       { x: 145, y: 0, z: 0 },
+      { x: 0, y: 0, z: -8 },
       {
         id: "anchor-01",
         position: { x: 130, y: 0, z: -30 },
@@ -58,6 +60,7 @@ describe("3D orbit player facing", () => {
     const curved = resolveOrbitPlayerFacingState(
       first,
       { x: 138, y: 4, z: -14 },
+      { x: -3, y: 0, z: -7 },
       {
         id: "anchor-01",
         position: { x: 125, y: 18, z: -32 },
@@ -75,10 +78,11 @@ describe("3D orbit player facing", () => {
     ).toBeCloseTo(1, 12);
   });
 
-  it("keeps the last grapple facing after release without snapping to flight", () => {
+  it("returns to the actual flight direction immediately after release", () => {
     const grappleFacing = resolveOrbitPlayerFacingState(
       createOrbitPlayerFacingState({ x: 0, y: 0, z: -1 }),
       { x: 145, y: 0, z: 0 },
+      { x: 0, y: 0, z: -8 },
       {
         id: "food-01",
         position: { x: 145, y: 40, z: 0 },
@@ -87,20 +91,43 @@ describe("3D orbit player facing", () => {
     const released = resolveOrbitPlayerFacingState(
       grappleFacing,
       { x: 100, y: 30, z: -80 },
+      { x: -3, y: 0, z: 4 },
       null,
     );
 
-    expect(released).toEqual({
-      direction: { x: 0, y: 1, z: 0 },
+    expect(released).toMatchObject({
       mode: "inertial",
       targetId: null,
     });
+    expect(released.direction.x).toBeCloseTo(-0.6, 12);
+    expect(released.direction.y).toBe(0);
+    expect(released.direction.z).toBeCloseTo(0.8, 12);
+  });
+
+  it("flips in real time when the actual velocity reverses", () => {
+    const forward = resolveOrbitPlayerFacingState(
+      createOrbitPlayerFacingState(),
+      { x: 145, y: 0, z: 0 },
+      { x: 0, y: 0, z: -12 },
+      null,
+    );
+    const reversed = resolveOrbitPlayerFacingState(
+      forward,
+      { x: 145, y: 0, z: -1 },
+      { x: 0, y: 0, z: 5 },
+      null,
+    );
+
+    expect(forward.direction).toEqual({ x: 0, y: 0, z: -1 });
+    expect(reversed.direction).toEqual({ x: 0, y: 0, z: 1 });
+    expect(dotVector3(forward.direction, reversed.direction)).toBe(-1);
   });
 
   it("holds a valid prior direction if player and target overlap", () => {
     const previous = resolveOrbitPlayerFacingState(
       createOrbitPlayerFacingState(),
       { x: 145, y: 0, z: 0 },
+      { x: 0, y: 0, z: -8 },
       {
         id: "food-01",
         position: { x: 130, y: 0, z: -30 },
@@ -109,6 +136,7 @@ describe("3D orbit player facing", () => {
     const overlapping = resolveOrbitPlayerFacingState(
       previous,
       { x: 100, y: 12, z: -20 },
+      { x: -2, y: 0, z: -6 },
       {
         id: "food-01",
         position: { x: 100, y: 12, z: -20 },

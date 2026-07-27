@@ -290,8 +290,8 @@ const HOOK: HookTuning = Object.freeze({
 const NITROGEN_RECOVERY: NitrogenRecoveryTuning = Object.freeze({
   startFuel: 100,
   maxFuel: 100,
-  acceleration: 6,
-  accelerationRange: createNumericRange(5, 7),
+  acceleration: 18,
+  accelerationRange: createNumericRange(15, 21),
   burnRatePerSecond: 30,
   burnRateRange: createNumericRange(25, 35),
   maximumContinuousBurnSeconds: 2.5,

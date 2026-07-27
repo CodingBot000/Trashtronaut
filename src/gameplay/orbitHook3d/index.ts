@@ -85,6 +85,7 @@ export {
   computeCollisionApproach,
   createDurabilityState,
   detectBodyContact,
+  shouldCollectOrbitContact,
   type BodyContactResult,
   type CollectOrbitBodyOptions,
   type CollectionVelocityMode,
@@ -93,6 +94,7 @@ export {
   type DurabilityDamageTransition,
   type DurabilityState,
   type DurabilityStatus,
+  type OrbitContactCollectionMode,
 } from "./OrbitInteractionRules";
 export {
   DEFAULT_ORBIT_TARGET_DIMENSION_MINIMUMS,

@@ -8,6 +8,7 @@ import {
   createDurabilityState,
   createOrbitSimulation,
   detectBodyContact,
+  shouldCollectOrbitContact,
   type OrbitBody3D,
 } from "../../src/gameplay/orbitHook3d";
 
@@ -64,6 +65,24 @@ describe("orbit interaction contact rules", () => {
     expect(withSkin.isContact).toBe(true);
     expect(withSkin.combinedRadius).toBe(3);
     expect(withSkin.surfaceGap).toBeCloseTo(0.01, 12);
+  });
+
+  it("collects pass-through food without a grapple but gates special pickups", () => {
+    const contact = { isContact: true };
+    const noContact = { isContact: false };
+
+    expect(
+      shouldCollectOrbitContact(contact, "pass-through", false),
+    ).toBe(true);
+    expect(
+      shouldCollectOrbitContact(contact, "grapple-only", false),
+    ).toBe(false);
+    expect(
+      shouldCollectOrbitContact(contact, "grapple-only", true),
+    ).toBe(true);
+    expect(
+      shouldCollectOrbitContact(noContact, "pass-through", true),
+    ).toBe(false);
   });
 
   it("computes approach speed and exact constant-velocity contact ETA", () => {

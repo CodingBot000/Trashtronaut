@@ -343,7 +343,7 @@ describe("limited nitrogen retro-burn", () => {
     expect(second.state.phase).toBe("cooldown");
     expect(second.state.fuel).toBeCloseTo(25, 10);
     expect(nitrogenDeltaVRemaining(second.state, RECOVERY)).toBeCloseTo(
-      5,
+      15,
       10,
     );
   });

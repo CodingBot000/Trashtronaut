@@ -30,6 +30,10 @@ export interface BodyContactResult {
   readonly isContact: boolean;
 }
 
+export type OrbitContactCollectionMode =
+  | "pass-through"
+  | "grapple-only";
+
 export interface CollisionApproachResult extends BodyContactResult {
   /** Velocity of B relative to A. */
   readonly relativeVelocity: Vector3;
@@ -210,6 +214,19 @@ export const detectBodyContact = (
     contactTolerance,
   );
 };
+
+/**
+ * Keeps collision geometry separate from collection policy. Ordinary food can
+ * be swept up by passing through its intake volume, while progression-critical
+ * pickups may still require a fully reeled grapple.
+ */
+export const shouldCollectOrbitContact = (
+  contact: Pick<BodyContactResult, "isContact">,
+  mode: OrbitContactCollectionMode,
+  grappleIntakeArmed: boolean,
+): boolean =>
+  contact.isContact &&
+  (mode === "pass-through" || grappleIntakeArmed);
 
 /**
  * Computes current closing speed and the exact sphere-contact ETA for straight,

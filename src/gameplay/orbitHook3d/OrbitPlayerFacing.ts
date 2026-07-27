@@ -49,11 +49,15 @@ export const createOrbitPlayerFacingState = (
 export const resolveOrbitPlayerFacingState = (
   previous: OrbitPlayerFacingState,
   playerPosition: Vector3,
+  playerVelocity: Vector3,
   grappleTarget: OrbitPlayerFacingTarget | null,
 ): OrbitPlayerFacingState => {
   if (grappleTarget === null) {
     return {
-      direction: previous.direction,
+      direction: normalizedOrFallback(
+        playerVelocity,
+        previous.direction,
+      ),
       mode: "inertial",
       targetId: null,
     };

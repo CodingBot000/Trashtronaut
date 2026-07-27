@@ -88,6 +88,7 @@ import {
   releaseHook,
   resolveOrbitPlayerFacingState,
   scaleVector3,
+  shouldCollectOrbitContact,
   selectOrbitBlueprintCandidates,
   selectDriftRescueCandidates,
   stepOrbitSimulation,
@@ -418,6 +419,7 @@ interface TargetMarkerVisual {
 interface CollectionSnapshot {
   readonly atS: number;
   readonly targetId: string;
+  readonly method: "grapple-intake" | "contact-pass";
   readonly resourceYield: number;
   readonly nitrogenYield: number;
   readonly nitrogenFuelBefore: number;
@@ -2349,6 +2351,7 @@ export class OrbitHook3DScene implements SceneScreen {
         ),
       },
       collection: {
+        acquireMode: "direct-contact-or-grapple-intake",
         resources: this.resources,
         goal: this.collectionGoal,
         absorbedCount: this.collectionCount,
@@ -3947,7 +3950,6 @@ export class OrbitHook3DScene implements SceneScreen {
           this.pointerHeld &&
           hook?.bodyBId === definition.id &&
           hook.length <= hook.minLength + 0.08;
-        if (!intakeArmed) continue;
         const contact = detectBodyContact(
           player,
           TUNING.objectScales.playerDrone.visualDiameter / 2,
@@ -3955,9 +3957,20 @@ export class OrbitHook3DScene implements SceneScreen {
           dimensions.visualDiameter / 2,
           FOOD_INTAKE_TOLERANCE,
         );
-        if (contact.isContact) {
+        if (
+          shouldCollectOrbitContact(
+            contact,
+            definition.interaction === "food"
+              ? "pass-through"
+              : "grapple-only",
+            intakeArmed,
+          )
+        ) {
           if (definition.interaction === "food") {
-            this.absorbTarget(definition);
+            this.absorbTarget(
+              definition,
+              intakeArmed ? "grapple-intake" : "contact-pass",
+            );
           } else {
             this.collectSpecialTarget(definition);
           }
@@ -4005,20 +4018,28 @@ export class OrbitHook3DScene implements SceneScreen {
     }
   }
 
-  private absorbTarget(definition: TargetDefinition): void {
+  private absorbTarget(
+    definition: TargetDefinition,
+    collectionMethod: CollectionSnapshot["method"],
+  ): void {
     const target = this.bodyByIdOrNull(definition.id);
     if (target === null || definition.interaction !== "food") return;
     const playerBefore = this.playerBody();
     const now = this.simulation.elapsedSeconds;
     const nitrogenFuelBefore = this.nitrogenState.fuel;
+    const hookTargetsItem =
+      this.simulation.hook?.bodyBId === definition.id ||
+      this.pendingTargetId === definition.id;
     const modifiers = this.runModifiers();
     const nitrogenYield =
       definition.nitrogenYield > 0
         ? definition.nitrogenYield + modifiers.nitrogenPickupBonus
         : 0;
 
-    this.pointerHeld = false;
-    this.releaseGrapple("absorbed");
+    if (hookTargetsItem) {
+      this.pointerHeld = false;
+      this.releaseGrapple("absorbed");
+    }
     this.simulation = collectOrbitBody(
       this.simulation,
       PLAYER_ID,
@@ -4082,6 +4103,7 @@ export class OrbitHook3DScene implements SceneScreen {
     this.lastCollection = {
       atS: now,
       targetId: definition.id,
+      method: collectionMethod,
       resourceYield: definition.resourceYield,
       nitrogenYield,
       nitrogenFuelBefore,
@@ -4103,8 +4125,12 @@ export class OrbitHook3DScene implements SceneScreen {
     if (this.driftGuidanceTargetId === definition.id) {
       this.driftGuidanceTargetId = null;
     }
-    this.selectedTarget = null;
-    this.pendingTargetId = null;
+    if (this.selectedTarget === definition.id) {
+      this.selectedTarget = null;
+    }
+    if (this.pendingTargetId === definition.id) {
+      this.pendingTargetId = null;
+    }
     this.collectedCargoVisuals.forEach((cargo, index) => {
       cargo.setEnabled(index < Math.min(6, this.collectionCount));
     });
@@ -4971,6 +4997,7 @@ export class OrbitHook3DScene implements SceneScreen {
     this.playerFacing = resolveOrbitPlayerFacingState(
       this.playerFacing,
       player.position,
+      player.velocity,
       target
         ? {
             id: target.id,
@@ -6551,7 +6578,7 @@ export class OrbitHook3DScene implements SceneScreen {
       `;
     } else if (this.phase === "ready") {
       this.hudStatus.innerHTML = `
-        <strong>${this.bossStageEnabled ? "일반 오브젝트로 조립 레벨을 올리세요" : `청록 먹이를 끝까지 당겨 자원 ${this.collectionGoal}개를 모으세요`}</strong>
+        <strong>${this.bossStageEnabled ? "일반 오브젝트로 조립 레벨을 올리세요" : `청록 먹이를 스치거나 당겨 자원 ${this.collectionGoal}개를 모으세요`}</strong>
         <span>${this.bossStageEnabled ? "레벨업마다 청사진 캡슐 2개 중 하나를 선택하고, 군사위성 코어 5/5를 탈취하면 클리어입니다." : "대형 군사위성은 높은 장력으로 부품 5개를 뜯어 탈취할 수 있습니다."}</span>
       `;
     } else if (this.grappleState === "flying") {
@@ -7009,7 +7036,7 @@ export class OrbitHook3DScene implements SceneScreen {
         <span>1.2s</span>
       </div>
       <section class="orbit-hook-legend">
-        <span><i class="orbit-hook-dot is-food"></i>청록 원 · 먹이 · 끝까지 감기</span>
+        <span><i class="orbit-hook-dot is-food"></i>청록 원 · 먹이 · 접촉 또는 끝까지 감기</span>
         <span><i class="orbit-hook-dot is-anchor"></i>황색 마름모 · 금지 앵커</span>
         <span><i class="orbit-hook-dot is-blueprint"></i>보라 캡슐 · 청사진 1개 선택</span>
         <span><i class="orbit-hook-dot is-near"></i>흐린 테두리 · 곧 사거리 진입</span>

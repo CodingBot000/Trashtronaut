@@ -95,6 +95,17 @@ describe("P0.5 3D orbit tuning", () => {
     ).toBe(true);
   });
 
+  it("uses the tripled nitrogen counter-thrust acceleration", () => {
+    const nitrogen = ORBIT_HOOK_3D_TUNING.nitrogenRecovery;
+
+    expect(nitrogen.acceleration).toBe(18);
+    expect(nitrogen.accelerationRange).toEqual({
+      min: 15,
+      max: 21,
+    });
+    expect(nitrogen.burnRatePerSecond).toBe(30);
+  });
+
   it("separates visual, collision, and picking sizes inside their design ranges", () => {
     for (const scale of Object.values(
       ORBIT_HOOK_3D_TUNING.objectScales,
