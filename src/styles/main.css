@@ -901,6 +901,104 @@ button {
   color: #ff697d;
 }
 
+.orbit-hook-assembly {
+  position: absolute;
+  z-index: 5;
+  left: 50%;
+  top: calc(max(16px, env(safe-area-inset-top)) + 44px);
+  display: grid;
+  width: min(410px, calc(100vw - 36px));
+  gap: 5px;
+  padding: 8px 12px;
+  border: 1px solid rgba(184, 108, 255, 0.28);
+  border-radius: 11px;
+  background: rgba(8, 7, 28, 0.78);
+  color: #c9badf;
+  font: 700 9px/1.2 "SFMono-Regular", Consolas, monospace;
+  transform: translateX(-50%);
+  backdrop-filter: blur(9px);
+  pointer-events: none;
+}
+
+.orbit-hook-assembly > div {
+  display: flex;
+  justify-content: space-between;
+  color: #d9b9ff;
+  letter-spacing: 0.09em;
+}
+
+.orbit-hook-assembly > div b {
+  color: #f5eaff;
+}
+
+.orbit-hook-assembly > em {
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.orbit-hook-assembly > em > i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #6de8ff, #b86cff, #ff4fd8);
+  box-shadow: 0 0 10px rgba(184, 108, 255, 0.7);
+}
+
+.orbit-hook-assembly > small {
+  color: #9ca4ba;
+  font-size: 8px;
+}
+
+.orbit-hook-assembly > strong {
+  color: #f0d9ff;
+  font-size: 9px;
+}
+
+.orbit-hook-assembly.has-choice {
+  border-color: rgba(203, 126, 255, 0.8);
+  box-shadow: 0 0 24px rgba(184, 76, 255, 0.24);
+}
+
+.orbit-hook-modules {
+  position: absolute;
+  z-index: 5;
+  right: calc(clamp(16px, 2.2vw, 30px) + 232px);
+  top: 174px;
+  display: grid;
+  gap: 5px;
+  padding: 8px 10px;
+  border: 1px solid rgba(255, 178, 28, 0.2);
+  border-radius: 9px;
+  background: rgba(22, 15, 2, 0.7);
+  color: #b9a77f;
+  font: 700 8px/1 "SFMono-Regular", Consolas, monospace;
+  letter-spacing: 0.08em;
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+
+.orbit-hook-modules > div {
+  display: flex;
+  gap: 4px;
+}
+
+.orbit-hook-modules i {
+  padding: 3px 5px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 4px;
+  color: #665f52;
+  font-style: normal;
+}
+
+.orbit-hook-modules i.is-installed {
+  border-color: rgba(93, 255, 202, 0.54);
+  background: rgba(10, 68, 57, 0.48);
+  box-shadow: 0 0 9px rgba(93, 255, 202, 0.16);
+  color: #a9ffe2;
+}
+
 .orbit-hook-nitrogen {
   position: absolute;
   z-index: 7;
@@ -1121,6 +1219,12 @@ button {
   transform: rotate(45deg);
 }
 
+.orbit-hook-dot.is-blueprint {
+  border-radius: 2px;
+  color: #b86cff;
+  transform: rotate(45deg);
+}
+
 .orbit-hook-dot.is-near {
   border: 1px dashed #8fa8c0;
   background: transparent;
@@ -1307,6 +1411,128 @@ button {
 
 .orbit-hook-drift-indicator.is-pending {
   border-style: dashed;
+}
+
+.orbit-hook-military-satellite-badge {
+  --tear-progress: 0%;
+  position: absolute;
+  z-index: 7;
+  display: grid;
+  min-width: 74px;
+  grid-template-columns: auto auto;
+  align-items: center;
+  gap: 2px 7px;
+  padding: 6px 9px 7px;
+  border: 1px solid rgba(255, 178, 28, 0.82);
+  border-radius: 10px;
+  background: rgba(28, 18, 2, 0.9);
+  box-shadow:
+    0 0 0 2px rgba(5, 10, 14, 0.7),
+    0 0 18px rgba(255, 156, 23, 0.28);
+  color: #ffe4a3;
+  font-family: "SFMono-Regular", Consolas, monospace;
+  pointer-events: none;
+  transform: translate(-50%, -100%);
+  backdrop-filter: blur(5px);
+}
+
+.orbit-hook-military-satellite-badge[hidden] {
+  display: none;
+}
+
+.orbit-hook-military-satellite-badge > i {
+  display: none;
+  grid-row: 1 / span 2;
+  align-self: center;
+  color: #ffc857;
+  font-style: normal;
+  font-size: 13px;
+  transform-origin: center;
+}
+
+.orbit-hook-military-satellite-badge > span {
+  color: #ffca65;
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+}
+
+.orbit-hook-military-satellite-badge > b {
+  justify-self: end;
+  color: #fff5d8;
+  font-size: 15px;
+  line-height: 1;
+  text-shadow: 0 0 9px rgba(255, 184, 54, 0.7);
+}
+
+.orbit-hook-military-satellite-badge > em {
+  display: none;
+  height: 4px;
+  grid-column: 1 / -1;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.orbit-hook-military-satellite-badge > em > u {
+  display: block;
+  width: var(--tear-progress);
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #ffc857, #ff5a36);
+  box-shadow: 0 0 8px rgba(255, 90, 54, 0.72);
+  text-decoration: none;
+}
+
+.orbit-hook-military-satellite-badge.is-latched > em {
+  display: block;
+}
+
+.orbit-hook-military-satellite-badge.is-straining {
+  border-color: #ff6b37;
+  box-shadow:
+    0 0 0 2px rgba(5, 10, 14, 0.72),
+    0 0 24px rgba(255, 77, 34, 0.56);
+}
+
+.orbit-hook-military-satellite-badge.is-offscreen {
+  grid-template-columns: auto auto auto;
+  transform: translate(-50%, -50%);
+}
+
+.orbit-hook-military-satellite-badge.is-offscreen > i {
+  display: inline-grid;
+}
+
+.orbit-hook-military-satellite-badge.is-breaking {
+  animation: military-satellite-break 220ms ease-in-out infinite alternate;
+}
+
+.orbit-hook-military-satellite-badge.is-captured {
+  border-color: rgba(93, 255, 202, 0.85);
+  background: rgba(2, 30, 29, 0.92);
+  box-shadow:
+    0 0 0 2px rgba(5, 10, 14, 0.72),
+    0 0 22px rgba(93, 255, 202, 0.42);
+  color: #baffea;
+}
+
+.orbit-hook-military-satellite-badge.is-captured > span,
+.orbit-hook-military-satellite-badge.is-captured > b {
+  color: #baffea;
+}
+
+@keyframes military-satellite-break {
+  from {
+    filter: brightness(1);
+    transform: translate(-50%, -100%) scale(1);
+  }
+
+  to {
+    filter: brightness(1.65);
+    transform: translate(-50%, -100%) scale(1.08);
+  }
 }
 
 @keyframes orbit-drift-signal-pulse {
@@ -1554,6 +1780,27 @@ button {
     font-size: 11px;
   }
 
+  .orbit-hook-assembly {
+    top: calc(max(8px, env(safe-area-inset-top)) + 84px);
+    width: min(330px, calc(100vw - 20px));
+    padding: 6px 9px;
+  }
+
+  .orbit-hook-assembly > small {
+    display: none;
+  }
+
+  .orbit-hook-modules {
+    right: max(8px, env(safe-area-inset-right));
+    top: 180px;
+    max-width: 220px;
+  }
+
+  .orbit-hook-modules > div {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
   .orbit-hook-nitrogen {
     right: max(10px, env(safe-area-inset-right));
     bottom: calc(max(92px, env(safe-area-inset-bottom) + 82px));
@@ -1589,6 +1836,15 @@ button {
     max-width: 154px;
     padding: 6px 8px;
     font-size: 8px;
+  }
+
+  .orbit-hook-military-satellite-badge {
+    min-width: 66px;
+    padding: 5px 7px 6px;
+  }
+
+  .orbit-hook-military-satellite-badge > b {
+    font-size: 13px;
   }
 
   .orbit-hook-velocity-indicator {
@@ -1686,6 +1942,16 @@ button {
 .result-stat strong {
   display: block;
   font-size: 24px;
+}
+
+.result-run-note {
+  margin: -8px 0 18px;
+  padding: 9px 12px;
+  border: 1px solid rgba(93, 255, 202, 0.22);
+  border-radius: 9px;
+  background: rgba(7, 43, 38, 0.35);
+  color: #a9ffe2 !important;
+  font: 700 10px/1.4 "SFMono-Regular", Consolas, monospace;
 }
 
 .modal-actions {

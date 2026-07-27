@@ -172,8 +172,11 @@ export class MainMenuScene implements SceneScreen {
       throw new Error("Menu controls were not created");
     }
 
-    const start3dGame = (): void =>
+    const start3dGame = (): void => {
+      this.services.run.resetNewRun();
+      this.services.run.checkpointStage();
       void this.services.navigate("orbit-3d");
+    };
     const start2dGame = (): void =>
       void this.services.navigate("orbit-2d");
     let muted = this.services.settings.muted;

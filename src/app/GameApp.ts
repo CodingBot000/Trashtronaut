@@ -23,6 +23,10 @@ import type {
   ScreenName,
   ScreenServices,
 } from "./SceneScreen";
+import {
+  createOrbitRunProgressionState,
+  type OrbitRunProgressionState,
+} from "../gameplay/orbitHook3d";
 
 declare global {
   interface Window {
@@ -42,6 +46,10 @@ export class GameApp {
   private readonly audioDirector: AudioDirector;
   private readonly compatibility: BrowserCompatibilityReport;
   private suspended = false;
+  private runProgression: OrbitRunProgressionState =
+    createOrbitRunProgressionState();
+  private stageCheckpoint: OrbitRunProgressionState =
+    this.runProgression;
 
   private constructor(
     private readonly engine: AbstractEngine,
@@ -202,6 +210,24 @@ export class GameApp {
       runtime: {
         renderer: this.renderer,
         compatibility: this.compatibility,
+      },
+      run: {
+        getState: () => this.runProgression,
+        replaceState: (state) => {
+          this.runProgression = state;
+        },
+        resetNewRun: () => {
+          this.runProgression = createOrbitRunProgressionState();
+          this.stageCheckpoint = this.runProgression;
+          return this.runProgression;
+        },
+        checkpointStage: () => {
+          this.stageCheckpoint = this.runProgression;
+        },
+        rollbackStage: () => {
+          this.runProgression = this.stageCheckpoint;
+          return this.runProgression;
+        },
       },
       navigate: this.navigate,
     };

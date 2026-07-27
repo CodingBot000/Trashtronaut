@@ -9,6 +9,7 @@ import type {
   BrowserCompatibilityReport,
   RendererBackend,
 } from "../platform/BrowserCompatibility";
+import type { OrbitRunProgressionState } from "../gameplay/orbitHook3d";
 
 export type ScreenName =
   | "menu"
@@ -24,6 +25,9 @@ export interface ResultData {
   readonly massScore: number;
   readonly attachedCount: number;
   readonly elapsedS: number;
+  readonly orbitRun?: OrbitRunProgressionState;
+  readonly militaryParts?: number;
+  readonly resourceBonus?: number;
 }
 
 export type Navigate = (
@@ -61,6 +65,13 @@ export interface ScreenServices {
   readonly runtime: {
     readonly renderer: RendererBackend;
     readonly compatibility: BrowserCompatibilityReport;
+  };
+  readonly run: {
+    readonly getState: () => OrbitRunProgressionState;
+    readonly replaceState: (state: OrbitRunProgressionState) => void;
+    readonly resetNewRun: () => OrbitRunProgressionState;
+    readonly checkpointStage: () => void;
+    readonly rollbackStage: () => OrbitRunProgressionState;
   };
   readonly navigate: Navigate;
 }

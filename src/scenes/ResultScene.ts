@@ -136,7 +136,7 @@ export class ResultScene implements SceneScreen {
   }
 
   private buildUi(): void {
-    const copy = {
+    const genericCopy = {
       success: {
         eyebrow: "RECOVERY CONFIRMED",
         title: "회수 성공",
@@ -153,6 +153,20 @@ export class ResultScene implements SceneScreen {
         body: "괜찮습니다. 궤도에는 내일도 쓰레기가 떠다닙니다. 물총 방향부터 다시 확인해 보세요.",
       },
     }[this.result.outcome];
+    const copy =
+      this.result.orbitRun && this.result.outcome === "success"
+        ? {
+            eyebrow: "CORE CAPTURED · RUN STATE RETAINED",
+            title: "군사위성 탈취 완료",
+            body: "중앙 코어를 회수했습니다. 청사진과 군사 부품은 같은 런의 다음 스테이지가 추가될 때 그대로 넘길 수 있는 상태로 보존됩니다.",
+          }
+        : genericCopy;
+    const blueprintCount = this.result.orbitRun
+      ? Object.values(this.result.orbitRun.upgradeRanks).reduce(
+          (sum, rank) => sum + rank,
+          0,
+        )
+      : 0;
     const layer = document.createElement("div");
     layer.className = "screen-overlay result-layer";
     layer.innerHTML = `
@@ -164,9 +178,23 @@ export class ResultScene implements SceneScreen {
           <div class="result-stat"><span class="hud-label">최종 점수</span><strong>${this.result.score}</strong></div>
           <div class="result-stat"><span class="hud-label">질량 점수</span><strong>${this.result.massScore}</strong></div>
           <div class="result-stat"><span class="hud-label">부착물</span><strong>${this.result.attachedCount}</strong></div>
+          ${
+            this.result.orbitRun
+              ? `
+                <div class="result-stat"><span class="hud-label">조립 레벨</span><strong>Lv.${this.result.orbitRun.assemblyLevel}</strong></div>
+                <div class="result-stat"><span class="hud-label">청사진</span><strong>${blueprintCount}</strong></div>
+                <div class="result-stat"><span class="hud-label">군사 부품</span><strong>${this.result.militaryParts ?? this.result.orbitRun.installedMilitaryModules.length}/5</strong></div>
+              `
+              : ""
+          }
         </div>
+        ${
+          this.result.orbitRun
+            ? `<p class="result-run-note">폐기물 보너스 ${this.result.resourceBonus ?? 0}/20 · 다음 스테이지 조립 +${this.result.orbitRun.nextStageAssemblyBonus} · 런 진행 데이터 메모리 유지</p>`
+            : ""
+        }
         <div class="modal-actions">
-          <button class="primary-button" data-retry>다시 출동</button>
+          <button class="primary-button" data-retry>${this.result.orbitRun ? "새 런 시작" : "다시 출동"}</button>
           <button class="secondary-button" data-menu>메뉴로</button>
         </div>
       </div>
@@ -175,7 +203,11 @@ export class ResultScene implements SceneScreen {
     const retry = layer.querySelector<HTMLButtonElement>("[data-retry]");
     const menu = layer.querySelector<HTMLButtonElement>("[data-menu]");
     if (!retry || !menu) throw new Error("Result controls were not created");
-    const retryGame = (): void => void this.services.navigate("stage");
+    const retryGame = (): void => {
+      this.services.run.resetNewRun();
+      this.services.run.checkpointStage();
+      void this.services.navigate("stage");
+    };
     const goMenu = (): void => void this.services.navigate("menu");
     retry.addEventListener("click", retryGame);
     menu.addEventListener("click", goMenu);

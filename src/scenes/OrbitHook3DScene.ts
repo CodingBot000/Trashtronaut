@@ -37,6 +37,10 @@ import {
 } from "../celestial/MoonSceneryOrbit";
 import {
   addVector3,
+  activateOrbitStageBossEarly,
+  advanceMilitarySatelliteState,
+  advanceOrbitAssembly,
+  advanceOrbitStageBoss,
   advanceDriftSoftlock,
   advanceDangerExposure,
   advanceNitrogenState,
@@ -45,15 +49,20 @@ import {
   attachHook,
   calculateOrbitSafety,
   collectOrbitBody,
+  captureOrbitStageBoss,
   computeHookForcePair,
   computeCollisionApproach,
   computeOrbitTargetDimensions,
   createCircularOrbitBody,
   createDurabilityState,
   createDriftSoftlockState,
+  createMilitarySatelliteState,
+  createOrbitRunProgressionState,
+  createOrbitStageBossState,
   createOrbitPlayerFacingState,
   createOrbitMissileState,
   createOrbitHookPhysicsConfig,
+  DEFAULT_MILITARY_SATELLITE_TUNING,
   DEFAULT_DRIFT_SOFTLOCK_TUNING,
   DEFAULT_ORBIT_MISSILE_TUNING,
   createOrbitSimulation,
@@ -66,6 +75,11 @@ import {
   evaluateNitrogenBurnAtState,
   magnitudeVector3,
   markDriftRescueActivated,
+  militarySatelliteAttackModifiers,
+  militarySatelliteCurrentPart,
+  militarySatelliteRequiredExcessImpulse,
+  militarySatelliteTearProgress,
+  installOrbitMilitaryModule,
   nitrogenDeltaVRemaining,
   normalizeVector3,
   predictTrajectory,
@@ -73,9 +87,14 @@ import {
   releaseHook,
   resolveOrbitPlayerFacingState,
   scaleVector3,
+  selectOrbitBlueprintCandidates,
   selectDriftRescueCandidates,
   stepOrbitSimulation,
   subtractVector3,
+  applyOrbitBlueprintChoice,
+  bankOrbitNextStageAssemblyBonus,
+  orbitAssemblyRequirement,
+  orbitRunUpgradeModifiers,
   type NitrogenBurnEligibility,
   type NitrogenState,
   type NitrogenStopReason,
@@ -83,12 +102,20 @@ import {
   type DriftReachabilitySummary,
   type DriftSoftlockState,
   type HookForcePair,
+  type MilitarySatellitePartRemovedEvent,
+  type MilitarySatelliteState,
+  type MilitarySatelliteTuning,
+  type OrbitBlueprintUpgradeDefinition,
   type OrbitBody3D,
+  type OrbitMaterialAffinityId,
   type OrbitMissileEvent,
   type OrbitMissileState,
+  type OrbitMissileTuning,
   type OrbitPlayerFacingState,
   type OrbitSafetySnapshot,
   type OrbitSimulationState,
+  type OrbitRunProgressionState,
+  type OrbitStageBossState,
   type TargetReachability,
   type Vector3 as PhysicsVector3,
 } from "../gameplay/orbitHook3d";
@@ -166,6 +193,12 @@ import {
 } from "../platform/ScreenshotSave";
 
 const PLAYER_ID = "munch-01-3d";
+const MILITARY_SATELLITE_ID = "heavy-satellite-3d";
+const BLUEPRINT_CAPSULE_IDS = Object.freeze([
+  "blueprint-capsule-alpha-3d",
+  "blueprint-capsule-beta-3d",
+] as const);
+const BOSS_SIGNAL_ID = "boss-signal-capsule-3d";
 const TUNING = ORBIT_HOOK_3D_TUNING;
 const HOOK_RANGE = TUNING.hook.maxRange;
 const HOOK_FLIGHT_SPEED = TUNING.hook.flightSpeed;
@@ -245,6 +278,28 @@ const resolveDriftSoftlockTestMode = (): DriftSoftlockTestMode => {
     : "none";
 };
 
+const resolveBossAutoSpawnSeconds = (): number => {
+  const raw = new URLSearchParams(window.location.search).get(
+    "bossAt",
+  );
+  if (raw === null || raw.trim() === "") return 180;
+  const requested = Number(raw);
+  return Number.isFinite(requested) && requested >= 0
+    ? requested
+    : 180;
+};
+
+type AssemblyTestMode = "none" | "blueprint" | "signal";
+
+const resolveAssemblyTestMode = (): AssemblyTestMode => {
+  const requested = new URLSearchParams(window.location.search).get(
+    "assemblyTest",
+  );
+  return requested === "blueprint" || requested === "signal"
+    ? requested
+    : "none";
+};
+
 type RunPhase =
   | "ready"
   | "running"
@@ -253,7 +308,12 @@ type RunPhase =
   | "crashed";
 type GrappleVisualState = "idle" | "flying" | "latched";
 type TargetVisualKind = OrbitTargetPrototypeKind;
-type TargetInteraction = "food" | "anchor";
+type TargetInteraction =
+  | "food"
+  | "anchor"
+  | "blueprint"
+  | "boss-signal";
+type SpecialTargetKind = "blueprint" | "boss-signal";
 type ZoomInputSource = "none" | "wheel" | "pinch";
 type ScreenshotUiState =
   | "idle"
@@ -284,6 +344,7 @@ interface TargetDefinition {
   readonly respawnDelaySeconds: number;
   readonly respawnAheadRadians: number;
   readonly reserve: boolean;
+  readonly special?: SpecialTargetKind;
 }
 
 interface DriftPendingOffer {
@@ -405,6 +466,8 @@ const EXTRACTION_UNLOCK_SECONDS: Readonly<
   long: 180,
 });
 const MISSILE_WARNING_SUPPRESS_SECONDS = 1.5;
+const MISSILE_INTERCEPT_RANGE_GU = 18;
+const MISSILE_INTERCEPT_COOLDOWN_SECONDS = 20;
 const MISSILE_TRAIL_SAMPLE_COUNT = 18;
 const NITROGEN_GUARANTEE_COOLDOWN_SECONDS = 8;
 const RECOVERY_ANCHOR_REBASE_COOLDOWN_SECONDS = 1.25;
@@ -453,30 +516,116 @@ const TARGETS: readonly TargetDefinition[] = Object.freeze(
     }),
   ),
 );
+const SPECIAL_TARGETS: readonly TargetDefinition[] = Object.freeze([
+  Object.freeze({
+    id: BLUEPRINT_CAPSULE_IDS[0],
+    label: "청사진 캡슐 A",
+    shortLabel: "BLUEPRINT A · 갈고리로 선택",
+    mass: 0.2,
+    orbitRadius: PHYSICS.orbitRadius,
+    angleRadians: 0,
+    orbitNormal: { x: 0, y: 1, z: 0 },
+    color: "#c878ff",
+    scaleId: "cargo",
+    sizeClass: "medium",
+    sizeMultiplier: 0.72,
+    visualKind: "cargo",
+    inclinationLabel: "blueprint",
+    spawnSector: "hookable",
+    interaction: "blueprint",
+    resourceYield: 0,
+    nitrogenYield: 0,
+    respawnDelaySeconds: Number.MAX_SAFE_INTEGER,
+    respawnAheadRadians: 0,
+    reserve: true,
+    special: "blueprint",
+  }),
+  Object.freeze({
+    id: BLUEPRINT_CAPSULE_IDS[1],
+    label: "청사진 캡슐 B",
+    shortLabel: "BLUEPRINT B · 갈고리로 선택",
+    mass: 0.2,
+    orbitRadius: PHYSICS.orbitRadius,
+    angleRadians: 0,
+    orbitNormal: { x: 0, y: 1, z: 0 },
+    color: "#8f7cff",
+    scaleId: "cargo",
+    sizeClass: "medium",
+    sizeMultiplier: 0.72,
+    visualKind: "cargo",
+    inclinationLabel: "blueprint",
+    spawnSector: "hookable",
+    interaction: "blueprint",
+    resourceYield: 0,
+    nitrogenYield: 0,
+    respawnDelaySeconds: Number.MAX_SAFE_INTEGER,
+    respawnAheadRadians: 0,
+    reserve: true,
+    special: "blueprint",
+  }),
+  Object.freeze({
+    id: BOSS_SIGNAL_ID,
+    label: "군사위성 호출 신호",
+    shortLabel: "BOSS SIGNAL · 조기 호출",
+    mass: 0.3,
+    orbitRadius: PHYSICS.orbitRadius,
+    angleRadians: 0,
+    orbitNormal: { x: 0, y: 1, z: 0 },
+    color: "#ff4fd8",
+    scaleId: "cargo",
+    sizeClass: "medium",
+    sizeMultiplier: 0.82,
+    visualKind: "cargo",
+    inclinationLabel: "boss-signal",
+    spawnSector: "hookable",
+    interaction: "boss-signal",
+    resourceYield: 0,
+    nitrogenYield: 0,
+    respawnDelaySeconds: Number.MAX_SAFE_INTEGER,
+    respawnAheadRadians: 0,
+    reserve: true,
+    special: "boss-signal",
+  }),
+]);
+const ALL_TARGETS: readonly TargetDefinition[] = Object.freeze([
+  ...TARGETS,
+  ...SPECIAL_TARGETS,
+]);
 const INITIAL_TARGETS: readonly TargetDefinition[] = Object.freeze(
   TARGETS.filter((definition) => !definition.reserve),
 );
 const TARGET_BY_ID: ReadonlyMap<string, TargetDefinition> = new Map(
-  TARGETS.map((definition) => [definition.id, definition]),
+  ALL_TARGETS.map((definition) => [definition.id, definition]),
 );
 
 const TARGET_ROLE_COLORS: Readonly<Record<TargetInteraction, string>> =
   Object.freeze({
     food: "#55f2cf",
     anchor: "#ffc857",
+    blueprint: "#b86cff",
+    "boss-signal": "#ff4fd8",
   });
+
+const targetReadabilityRole = (
+  definition: TargetDefinition,
+): "food" | "anchor" =>
+  definition.interaction === "anchor" ? "anchor" : "food";
 
 const targetPrototypePresentation = (
   definition: TargetDefinition,
 ) => prototypePresentationFor(definition.visualKind);
 
 const targetBodyColor = (definition: TargetDefinition): string =>
-  ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED
+  definition.special
+    ? definition.color
+    : ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED
     ? targetPrototypePresentation(definition).bodyColor
     : definition.color;
 
 const targetWorldLabel = (definition: TargetDefinition): string =>
-  ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED
+  definition.special
+    ? definition.shortLabel
+    : ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED
     ? targetPrototypePresentation(definition).worldLabel
     : definition.shortLabel;
 
@@ -557,6 +706,8 @@ export class OrbitHook3DScene implements SceneScreen {
   private readonly feedbackPulseMaterial: StandardMaterial;
   private readonly nitrogenPlumeRoot: TransformNode;
   private readonly nitrogenPlumeMaterial: StandardMaterial;
+  private readonly nitrogenPlumeCoreMaterial: StandardMaterial;
+  private readonly nitrogenPlumePuffs: Mesh[] = [];
   private readonly collectedCargoVisuals: Mesh[] = [];
   private readonly missileVisual: TransformNode;
   private missileWarningLine: LinesMesh;
@@ -568,6 +719,8 @@ export class OrbitHook3DScene implements SceneScreen {
   private readonly missileDetonationMaterial: StandardMaterial;
   private readonly hudTelemetry: HTMLElement;
   private readonly hudHull: HTMLElement;
+  private readonly hudAssembly: HTMLElement;
+  private readonly hudModules: HTMLElement;
   private readonly hudNitrogen: HTMLElement;
   private readonly nitrogenFill: HTMLElement;
   private readonly nitrogenValue: HTMLElement;
@@ -578,7 +731,11 @@ export class OrbitHook3DScene implements SceneScreen {
   private readonly telemetryToggleLabel: HTMLElement;
   private readonly hudStatus: HTMLElement;
   private readonly velocityIndicator: HTMLElement;
+  private readonly velocityIndicatorReadout: HTMLElement;
   private readonly driftIndicator: HTMLElement;
+  private readonly militarySatelliteBadge: HTMLElement;
+  private readonly militarySatelliteBadgeCount: HTMLElement;
+  private readonly militarySatelliteTearFill: HTMLElement;
   private readonly tensionFill: HTMLElement;
   private readonly tutorial: HTMLElement;
   private readonly reticle: HTMLElement;
@@ -596,12 +753,23 @@ export class OrbitHook3DScene implements SceneScreen {
   private readonly missileAlert: HTMLElement;
   private readonly disposers: Array<() => void> = [];
   private readonly stageProfile = resolveStageProfile();
+  private readonly bossStageEnabled = this.stageProfile.id === "long";
   private readonly collectionGoal =
     COLLECTION_GOALS[this.stageProfile.id];
   private readonly extractionUnlockSeconds =
     EXTRACTION_UNLOCK_SECONDS[this.stageProfile.id];
   private readonly driftSoftlockTestMode =
     resolveDriftSoftlockTestMode();
+  private readonly assemblyTestMode = resolveAssemblyTestMode();
+  private runProgression: OrbitRunProgressionState =
+    createOrbitRunProgressionState();
+  private bossStageState: OrbitStageBossState =
+    createOrbitStageBossState(resolveBossAutoSpawnSeconds());
+  private readonly blueprintChoicesByTarget = new Map<
+    string,
+    OrbitBlueprintUpgradeDefinition
+  >();
+  private bossSignalSpawned = false;
 
   private simulation: OrbitSimulationState;
   private phase: RunPhase = "ready";
@@ -659,6 +827,10 @@ export class OrbitHook3DScene implements SceneScreen {
   private impactInvulnerabilityS = 0;
   private missileWarningSuppressS = 0;
   private missileState: OrbitMissileState = createOrbitMissileState();
+  private missileInterceptorCooldownS = 0;
+  private militarySatelliteState: MilitarySatelliteState =
+    createMilitarySatelliteState();
+  private militarySatelliteBadgePulseS = 0;
   private targetRespawnAtS = new Map<string, number>();
   private targetRespawnCount = new Map<string, number>();
   private sceneryActiveCount =
@@ -693,6 +865,7 @@ export class OrbitHook3DScene implements SceneScreen {
   private readonly driftRescueTargetIds = new Set<string>();
   private lastDriftRescueAction: string | null = null;
   private feedbackPulseRemainingS = 0;
+  private feedbackPulseWorldPosition: PhysicsVector3 | null = null;
   private previousRadial: PhysicsVector3 = { x: 1, y: 0, z: 0 };
   private lapProgress: OrbitLapProgress = createOrbitLapProgress();
   private dangerExposureS = 0;
@@ -726,6 +899,32 @@ export class OrbitHook3DScene implements SceneScreen {
     private readonly canvas: HTMLCanvasElement,
     private readonly services: ScreenServices,
   ) {
+    this.runProgression = services.run.getState();
+    if (
+      this.assemblyTestMode !== "none" &&
+      this.runProgression.assemblyLevel === 0
+    ) {
+      const seededProgression = advanceOrbitAssembly(
+        this.runProgression,
+        {
+          progress: this.assemblyTestMode === "signal" ? 13 : 4,
+          affinity: "circuit",
+        },
+      ).state;
+      this.runProgression =
+        this.assemblyTestMode === "signal"
+          ? {
+              ...seededProgression,
+              pendingBlueprintChoices: 0,
+            }
+          : seededProgression;
+      services.run.replaceState(this.runProgression);
+    }
+    services.run.checkpointStage();
+    this.durability = createDurabilityState(
+      PLAYER_MAX_HULL + this.runModifiers().hullBonus,
+      { criticalThreshold: 1 },
+    );
     this.scene = new Scene(engine);
     this.scene.clearColor = new Color4(0.0015, 0.004, 0.014, 1);
     this.spaceBackdrop = createSpaceBackdrop(
@@ -857,7 +1056,7 @@ export class OrbitHook3DScene implements SceneScreen {
     }
 
     this.playerVisual = this.createPlayerVisual();
-    for (const definition of TARGETS) {
+    for (const definition of ALL_TARGETS) {
       this.targetVisuals.set(
         definition.id,
         this.createTargetVisual(definition),
@@ -981,21 +1180,21 @@ export class OrbitHook3DScene implements SceneScreen {
     const nitrogenPlume = MeshBuilder.CreateCylinder(
       "orbit-3d-nitrogen-plume",
       {
-        height: 9,
-        diameterTop: 0.45,
-        diameterBottom: 4.2,
-        tessellation: 14,
+        height: 10.8,
+        diameterTop: 5.2,
+        diameterBottom: 0.5,
+        tessellation: 18,
       },
       this.scene,
     );
     nitrogenPlume.parent = this.nitrogenPlumeRoot;
-    nitrogenPlume.position.z = 4.8;
+    nitrogenPlume.position.z = 5.6;
     nitrogenPlume.rotation.x = Math.PI / 2;
     this.nitrogenPlumeMaterial = this.createMaterial(
       "orbit-3d-nitrogen-plume-material",
-      "#b9fbff",
-      "#52eaff",
-      0.7,
+      "#75f3ff",
+      "#25dfff",
+      0.5,
     );
     this.nitrogenPlumeMaterial.disableLighting = true;
     this.nitrogenPlumeMaterial.backFaceCulling = false;
@@ -1003,6 +1202,45 @@ export class OrbitHook3DScene implements SceneScreen {
     nitrogenPlume.material = this.nitrogenPlumeMaterial;
     nitrogenPlume.renderingGroupId = 2;
     nitrogenPlume.isPickable = false;
+
+    const nitrogenPlumeCore = MeshBuilder.CreateCylinder(
+      "orbit-3d-nitrogen-plume-core",
+      {
+        height: 8.2,
+        diameterTop: 2.1,
+        diameterBottom: 0.32,
+        tessellation: 14,
+      },
+      this.scene,
+    );
+    nitrogenPlumeCore.parent = this.nitrogenPlumeRoot;
+    nitrogenPlumeCore.position.z = 4.25;
+    nitrogenPlumeCore.rotation.x = Math.PI / 2;
+    this.nitrogenPlumeCoreMaterial = this.createMaterial(
+      "orbit-3d-nitrogen-plume-core-material",
+      "#edffff",
+      "#a7fbff",
+      0.92,
+    );
+    this.nitrogenPlumeCoreMaterial.disableLighting = true;
+    this.nitrogenPlumeCoreMaterial.backFaceCulling = false;
+    this.nitrogenPlumeCoreMaterial.disableDepthWrite = true;
+    nitrogenPlumeCore.material = this.nitrogenPlumeCoreMaterial;
+    nitrogenPlumeCore.renderingGroupId = 2;
+    nitrogenPlumeCore.isPickable = false;
+
+    for (let index = 0; index < 5; index += 1) {
+      const puff = MeshBuilder.CreateSphere(
+        `orbit-3d-nitrogen-puff-${index}`,
+        { diameter: 1, segments: 8 },
+        this.scene,
+      );
+      puff.parent = this.nitrogenPlumeRoot;
+      puff.material = this.nitrogenPlumeCoreMaterial;
+      puff.renderingGroupId = 2;
+      puff.isPickable = false;
+      this.nitrogenPlumePuffs.push(puff);
+    }
     this.nitrogenPlumeRoot.setEnabled(false);
 
     this.missileVisual = this.createMissileVisual();
@@ -1079,6 +1317,8 @@ export class OrbitHook3DScene implements SceneScreen {
     const ui = this.buildUi();
     this.hudTelemetry = ui.telemetry;
     this.hudHull = ui.hull;
+    this.hudAssembly = ui.assembly;
+    this.hudModules = ui.modules;
     this.hudNitrogen = ui.nitrogen;
     this.nitrogenFill = ui.nitrogenFill;
     this.nitrogenValue = ui.nitrogenValue;
@@ -1089,7 +1329,12 @@ export class OrbitHook3DScene implements SceneScreen {
     this.telemetryToggleLabel = ui.telemetryToggleLabel;
     this.hudStatus = ui.status;
     this.velocityIndicator = ui.velocityIndicator;
+    this.velocityIndicatorReadout = ui.velocityIndicatorReadout;
     this.driftIndicator = ui.driftIndicator;
+    this.militarySatelliteBadge = ui.militarySatelliteBadge;
+    this.militarySatelliteBadgeCount =
+      ui.militarySatelliteBadgeCount;
+    this.militarySatelliteTearFill = ui.militarySatelliteTearFill;
     this.tensionFill = ui.tension;
     this.tutorial = ui.tutorial;
     this.reticle = ui.reticle;
@@ -1134,6 +1379,271 @@ export class OrbitHook3DScene implements SceneScreen {
 
   private remainingTimeSeconds(): number | null {
     return remainingOrbitSessionSeconds(this.sessionClockInput());
+  }
+
+  private runModifiers() {
+    return orbitRunUpgradeModifiers(this.runProgression);
+  }
+
+  private directorTargets(): readonly TargetDefinition[] {
+    return TARGETS.filter(
+      (definition) =>
+        definition.id !== MILITARY_SATELLITE_ID ||
+        !this.bossStageEnabled ||
+        this.bossStageState.phase === "active",
+    );
+  }
+
+  private effectiveHookRange(): number {
+    return HOOK_RANGE * this.runModifiers().hookRangeMultiplier;
+  }
+
+  private effectiveHookFlightSpeed(): number {
+    return (
+      HOOK_FLIGHT_SPEED *
+      this.runModifiers().hookFlightSpeedMultiplier
+    );
+  }
+
+  private effectiveReelSpeed(): number {
+    return HOOK_REEL_SPEED * this.runModifiers().reelSpeedMultiplier;
+  }
+
+  private effectiveFlowWindowSeconds(): number {
+    return (
+      FLOW_WINDOW_SECONDS +
+      this.runModifiers().flowWindowBonusSeconds
+    );
+  }
+
+  private effectiveNitrogenTuning() {
+    const modifiers = this.runModifiers();
+    return {
+      ...NITROGEN_RECOVERY,
+      burnRatePerSecond:
+        NITROGEN_RECOVERY.burnRatePerSecond *
+        modifiers.nitrogenBurnRateMultiplier *
+        (modifiers.attitudeControl ? 0.8 : 1),
+      reignitionCooldownSeconds: modifiers.attitudeControl
+        ? Math.min(
+            NITROGEN_RECOVERY.reignitionCooldownSeconds,
+            0.1,
+          )
+        : NITROGEN_RECOVERY.reignitionCooldownSeconds,
+      maximumContinuousBurnSeconds: modifiers.attitudeControl
+        ? NITROGEN_RECOVERY.maximumContinuousBurnSeconds * 1.12
+        : NITROGEN_RECOVERY.maximumContinuousBurnSeconds,
+    };
+  }
+
+  private effectiveMilitarySatelliteTuning(): MilitarySatelliteTuning {
+    return {
+      ...DEFAULT_MILITARY_SATELLITE_TUNING,
+      requiredExcessImpulse:
+        DEFAULT_MILITARY_SATELLITE_TUNING.requiredExcessImpulse *
+        this.runModifiers().dismantleRequirementMultiplier,
+    };
+  }
+
+  private materialAffinityFor(
+    definition: TargetDefinition,
+  ): OrbitMaterialAffinityId {
+    if (definition.visualKind === "nitrogen") return "propellant";
+    if (definition.visualKind === "cargo") return "circuit";
+    return "structure";
+  }
+
+  private spawnSpecialTarget(
+    definition: TargetDefinition,
+    aheadRadians: number,
+  ): void {
+    if (this.bodyByIdOrNull(definition.id) !== null) return;
+    const player = this.playerBody();
+    const body = createCircularOrbitBody(
+      {
+        id: definition.id,
+        mass: definition.mass,
+        radius: clamp(
+          magnitudeVector3(player.position),
+          TUNING.orbit.activityRadius.min + 2,
+          TUNING.orbit.activityRadius.max - 2,
+        ),
+        angleRadians: aheadRadians,
+        orbitNormal: definition.orbitNormal,
+        radialDirection: player.position,
+      },
+      PHYSICS,
+    );
+    this.simulation = {
+      ...this.simulation,
+      bodies: [...this.simulation.bodies, body],
+    };
+    this.setTargetActive(definition.id, true);
+  }
+
+  private removeSpecialTarget(targetId: string): void {
+    if (
+      this.simulation.hook?.bodyBId === targetId ||
+      this.pendingTargetId === targetId
+    ) {
+      this.pointerHeld = false;
+      this.releaseGrapple("special-target-resolved");
+    }
+    this.simulation = {
+      ...this.simulation,
+      bodies: this.simulation.bodies.filter(
+        (body) => body.id !== targetId,
+      ),
+    };
+    this.setTargetActive(targetId, false);
+    if (this.selectedTarget === targetId) this.selectedTarget = null;
+  }
+
+  private spawnPendingBlueprintChoice(): void {
+    if (
+      this.runProgression.pendingBlueprintChoices <= 0 ||
+      BLUEPRINT_CAPSULE_IDS.some(
+        (targetId) => this.bodyByIdOrNull(targetId) !== null,
+      )
+    ) {
+      return;
+    }
+    const candidates = selectOrbitBlueprintCandidates(
+      this.runProgression,
+    );
+    if (candidates === null) return;
+    this.blueprintChoicesByTarget.clear();
+    BLUEPRINT_CAPSULE_IDS.forEach((targetId, index) => {
+      const definition = TARGET_BY_ID.get(targetId);
+      const candidate = candidates[index];
+      if (!definition || !candidate) return;
+      this.blueprintChoicesByTarget.set(targetId, candidate);
+      this.spawnSpecialTarget(
+        definition,
+        index === 0 ? 0.07 : 0.21,
+      );
+    });
+    this.lastTransition = "blueprint-choice-spawned";
+    this.services.announce(
+      `청사진 선택. A ${candidates[0].label}, B ${candidates[1].label}`,
+      { durationMs: 3600, cue: "event" },
+    );
+  }
+
+  private spawnBossSignal(): void {
+    if (
+      !this.bossStageEnabled ||
+      this.bossSignalSpawned ||
+      this.bossStageState.phase !== "signal-ready" ||
+      this.blueprintChoicesByTarget.size > 0
+    ) {
+      return;
+    }
+    const definition = TARGET_BY_ID.get(BOSS_SIGNAL_ID);
+    if (!definition) return;
+    this.bossSignalSpawned = true;
+    this.spawnSpecialTarget(definition, 0.18);
+    this.lastTransition = "boss-signal-spawned";
+    this.services.announce(
+      "조립 Lv.3 달성. 자홍색 신호 캡슐을 회수하면 군사위성을 조기 호출합니다.",
+      { durationMs: 4200, cue: "event" },
+    );
+  }
+
+  private spawnMilitarySatellite(): void {
+    if (!this.bossStageEnabled) return;
+    this.removeSpecialTarget(BOSS_SIGNAL_ID);
+    const definition = TARGET_BY_ID.get(MILITARY_SATELLITE_ID);
+    if (!definition) return;
+    if (this.bodyByIdOrNull(MILITARY_SATELLITE_ID) === null) {
+      const player = this.playerBody();
+      const body = createCircularOrbitBody(
+        {
+          id: definition.id,
+          mass: definition.mass,
+          radius: clamp(
+            magnitudeVector3(player.position) + 1.5,
+            TUNING.orbit.activityRadius.min + 2,
+            TUNING.orbit.activityRadius.max - 2,
+          ),
+          angleRadians: 0.2,
+          orbitNormal: definition.orbitNormal,
+          radialDirection: player.position,
+        },
+        PHYSICS,
+      );
+      this.simulation = {
+        ...this.simulation,
+        bodies: [...this.simulation.bodies, body],
+      };
+    }
+    this.setTargetActive(MILITARY_SATELLITE_ID, true);
+    this.lastTransition =
+      `military-boss-spawned:${this.bossStageState.activationReason}`;
+    this.services.announce(
+      "군사위성 접근. 높은 장력으로 부품 5개를 순서대로 탈취하세요.",
+      { durationMs: 4200, cue: "alert" },
+    );
+  }
+
+  private updateBossStageDirector(): void {
+    if (!this.bossStageEnabled) return;
+    const result = advanceOrbitStageBoss(
+      this.bossStageState,
+      this.simulation.elapsedSeconds,
+      this.runProgression.assemblyLevel,
+    );
+    this.bossStageState = result.state;
+    if (result.shouldSpawnBoss) this.spawnMilitarySatellite();
+    this.spawnPendingBlueprintChoice();
+    if (
+      result.becameSignalReady ||
+      this.bossStageState.phase === "signal-ready"
+    ) {
+      this.spawnBossSignal();
+    }
+  }
+
+  private collectSpecialTarget(definition: TargetDefinition): void {
+    const targetId = definition.id;
+    if (definition.interaction === "blueprint") {
+      const choice = this.blueprintChoicesByTarget.get(targetId);
+      if (!choice) return;
+      this.pointerHeld = false;
+      this.releaseGrapple("blueprint-selected");
+      this.runProgression = applyOrbitBlueprintChoice(
+        this.runProgression,
+        choice.id,
+      );
+      this.services.run.replaceState(this.runProgression);
+      BLUEPRINT_CAPSULE_IDS.forEach((id) =>
+        this.removeSpecialTarget(id),
+      );
+      this.blueprintChoicesByTarget.clear();
+      this.score += 150;
+      this.lastTransition = `blueprint-selected:${choice.id}`;
+      this.startFeedbackPulse("#b86cff", this.playerBody().position);
+      this.services.audio.playCue("collect");
+      this.services.announce(
+        `${choice.label} Mk${this.runProgression.upgradeRanks[choice.id]} 장착 · ${choice.description}`,
+        { durationMs: 3600, cue: "event" },
+      );
+      return;
+    }
+    if (
+      definition.interaction === "boss-signal" &&
+      this.bossStageState.phase === "signal-ready"
+    ) {
+      this.pointerHeld = false;
+      this.releaseGrapple("boss-signal-collected");
+      this.removeSpecialTarget(BOSS_SIGNAL_ID);
+      this.bossStageState = activateOrbitStageBossEarly(
+        this.bossStageState,
+        this.simulation.elapsedSeconds,
+      );
+      this.score += 300;
+      this.spawnMilitarySatellite();
+    }
   }
 
   private calculateCurrentOrbitSafety(
@@ -1186,7 +1696,7 @@ export class OrbitHook3DScene implements SceneScreen {
       player.velocity,
       safety,
       PHYSICS.gravityMu,
-      NITROGEN_RECOVERY,
+      this.effectiveNitrogenTuning(),
       Math.min(1 / 60, PHYSICS.maxStepSeconds),
     );
   }
@@ -1200,7 +1710,7 @@ export class OrbitHook3DScene implements SceneScreen {
       deltaSeconds,
       inputHeld: this.nitrogenInputHeld(),
       eligibility: this.nitrogenEligibility(safety),
-      tuning: NITROGEN_RECOVERY,
+      tuning: this.effectiveNitrogenTuning(),
     });
     this.nitrogenState = result.state;
 
@@ -1300,13 +1810,22 @@ export class OrbitHook3DScene implements SceneScreen {
       if (stepS > 0) {
         this.updateTargetRespawns();
         this.updateDriftPendingOffers();
+        this.updateBossStageDirector();
         this.missileWarningSuppressS = Math.max(
           0,
           this.missileWarningSuppressS - stepS,
         );
+        this.missileInterceptorCooldownS = Math.max(
+          0,
+          this.missileInterceptorCooldownS - stepS,
+        );
         this.impactInvulnerabilityS = Math.max(
           0,
           this.impactInvulnerabilityS - stepS,
+        );
+        this.militarySatelliteBadgePulseS = Math.max(
+          0,
+          this.militarySatelliteBadgePulseS - stepS,
         );
         this.updateHookFlight(stepS);
         const hookForces = this.hookForces();
@@ -1316,6 +1835,12 @@ export class OrbitHook3DScene implements SceneScreen {
           this.accumulatedHookImpulse += hookForces.tension * stepS;
         } else {
           this.currentTension = 0;
+        }
+        if (
+          !this.bossStageEnabled ||
+          this.bossStageState.phase === "active"
+        ) {
+          this.advanceMilitarySatellite(stepS, hookForces);
         }
         const safetyBeforeStep =
           this.calculateCurrentOrbitSafety(this.previousOrbitRisk);
@@ -1333,7 +1858,7 @@ export class OrbitHook3DScene implements SceneScreen {
         if (
           this.lastFlowEventAtS !== null &&
           this.simulation.elapsedSeconds - this.lastFlowEventAtS >
-            FLOW_WINDOW_SECONDS
+            this.effectiveFlowWindowSeconds()
         ) {
           this.flowMultiplier = 1;
           this.lastFlowEventAtS = null;
@@ -1350,6 +1875,7 @@ export class OrbitHook3DScene implements SceneScreen {
         }
         if (
           this.phase === "running" &&
+          !this.bossStageEnabled &&
           this.resources >= this.collectionGoal &&
           this.simulation.elapsedSeconds >=
             this.extractionUnlockSeconds
@@ -1362,7 +1888,13 @@ export class OrbitHook3DScene implements SceneScreen {
         isOrbitSessionTimeExpired(this.sessionClockInput())
       ) {
         this.finishRun(
-          this.resources >= this.collectionGoal ? "complete" : "failed",
+          this.bossStageEnabled
+            ? this.bossStageState.phase === "captured"
+              ? "complete"
+              : "failed"
+            : this.resources >= this.collectionGoal
+              ? "complete"
+              : "failed",
         );
       }
     }
@@ -1384,9 +1916,26 @@ export class OrbitHook3DScene implements SceneScreen {
     const tetherMode =
       grappleTargetDefinition === undefined
         ? null
-        : grappleTargetDefinition.interaction === "food"
-          ? "capture-food"
-          : "swing-anchor";
+        : grappleTargetId === MILITARY_SATELLITE_ID
+          ? "dismantle-military-satellite"
+          : grappleTargetDefinition.interaction === "food"
+            ? "capture-food"
+            : grappleTargetDefinition.interaction === "blueprint"
+              ? "select-blueprint"
+              : grappleTargetDefinition.interaction === "boss-signal"
+                ? "activate-boss-signal"
+                : "swing-anchor";
+    const militarySatelliteBody =
+      this.bodyByIdOrNull(MILITARY_SATELLITE_ID);
+    const militarySatellitePart = militarySatelliteCurrentPart(
+      this.militarySatelliteState,
+    );
+    const militarySatelliteProgress = militarySatelliteTearProgress(
+      this.militarySatelliteState,
+      this.effectiveMilitarySatelliteTuning(),
+    );
+    const militaryMissileTuning =
+      this.militarySatelliteMissileTuning();
     const trajectory = this.releaseTrajectory();
     const orbitMetrics = calculateOrbitMetrics3D(
       player.position,
@@ -1451,7 +2000,7 @@ export class OrbitHook3DScene implements SceneScreen {
         ) <= HOOK_RANGE;
       if (!inRange) continue;
       inRangeBehaviorTargets += 1;
-      if (definition.interaction === "food") {
+      if (definition.interaction !== "anchor") {
         foodInRange += 1;
         if (definition.visualKind === "nitrogen") {
           nitrogenInRange += 1;
@@ -1514,18 +2063,56 @@ export class OrbitHook3DScene implements SceneScreen {
           4,
         ),
         objective: {
-          type: "collect-and-survive",
+          type: this.bossStageEnabled
+            ? "capture-military-satellite-core"
+            : "collect-and-survive",
           resources: this.resources,
           goal: this.collectionGoal,
           collectionComplete: this.resources >= this.collectionGoal,
+          resourceRole: this.bossStageEnabled
+            ? "optional-next-stage-bonus"
+            : "required",
           extractionUnlockAtS: this.extractionUnlockSeconds,
           extractionReady:
             this.simulation.elapsedSeconds >=
             this.extractionUnlockSeconds,
           complete:
-            this.resources >= this.collectionGoal &&
-            this.simulation.elapsedSeconds >=
-              this.extractionUnlockSeconds,
+            this.bossStageEnabled
+              ? this.bossStageState.phase === "captured"
+              : this.resources >= this.collectionGoal &&
+                this.simulation.elapsedSeconds >=
+                  this.extractionUnlockSeconds,
+        },
+      },
+      runProgression: {
+        debugMode: this.assemblyTestMode,
+        ...this.runProgression,
+        nextAssemblyRequirement: orbitAssemblyRequirement(
+          this.runProgression.assemblyLevel,
+        ),
+        modifiers: this.runModifiers(),
+        blueprintChoices: [...this.blueprintChoicesByTarget].map(
+          ([targetId, choice]) => ({
+            targetId,
+            ...choice,
+            currentRank: this.runProgression.upgradeRanks[choice.id],
+          }),
+        ),
+        boss: {
+          enabled: this.bossStageEnabled,
+          ...this.bossStageState,
+          signalTargetPresent:
+            this.bodyByIdOrNull(BOSS_SIGNAL_ID) !== null,
+        },
+        moduleRuntime: {
+          missileInterceptorRange: MISSILE_INTERCEPT_RANGE_GU,
+          missileInterceptorCooldownS: round(
+            this.missileInterceptorCooldownS,
+            2,
+          ),
+          missileInterceptorReady:
+            this.runModifiers().missileInterceptor &&
+            this.missileInterceptorCooldownS <= 0,
         },
       },
       physics: {
@@ -1653,6 +2240,26 @@ export class OrbitHook3DScene implements SceneScreen {
           fuel: round(this.nitrogenState.fuel, 2),
           maximum: this.nitrogenState.maxFuel,
           phase: this.nitrogenState.phase,
+          visual: {
+            enabled: this.nitrogenPlumeRoot.isEnabled(),
+            rule:
+              "cyan exhaust follows actual velocity; retro acceleration is exactly opposite it",
+            exhaustDirection:
+              magnitudeVector3(player.velocity) <=
+              NITROGEN_RECOVERY.lowSpeedCutoff
+                ? null
+                : this.vectorState(normalizeVector3(player.velocity)),
+            accelerationDirection:
+              magnitudeVector3(player.velocity) <=
+              NITROGEN_RECOVERY.lowSpeedCutoff
+                ? null
+                : this.vectorState(
+                    scaleVector3(
+                      normalizeVector3(player.velocity),
+                      -1,
+                    ),
+                  ),
+          },
         },
       },
       screenshot: {
@@ -1672,7 +2279,7 @@ export class OrbitHook3DScene implements SceneScreen {
         velocityArrow: {
           enabled: !this.velocityIndicator.hidden,
           meaning:
-            "screen projection of actual XYZ velocity direction",
+            "Earth-relative actual XYZ velocity projected into the active camera",
           direction:
             magnitudeVector3(player.velocity) <= 1e-9
               ? null
@@ -1755,18 +2362,85 @@ export class OrbitHook3DScene implements SceneScreen {
           : null,
         lastImpact: this.lastImpact,
       },
-      defense: {
-        phase: this.missileState.phase,
-        elapsedS: round(this.missileState.elapsedSeconds, 3),
-        nextWarningInS: round(
-          Math.max(
-            0,
-            this.missileState.nextLaunchAtSeconds -
-              DEFAULT_ORBIT_MISSILE_TUNING.warningSeconds -
-              this.missileState.elapsedSeconds,
+      militarySatellite: {
+        targetId: MILITARY_SATELLITE_ID,
+        bodyPresent: militarySatelliteBody !== null,
+        active:
+          militarySatelliteBody !== null &&
+          !this.militarySatelliteState.captured,
+        singlePhysicsBody: true,
+        singleGrappleTarget: true,
+        removedParts: this.militarySatelliteState.removedParts,
+        totalParts:
+          DEFAULT_MILITARY_SATELLITE_TUNING.totalParts,
+        remainingParts:
+          DEFAULT_MILITARY_SATELLITE_TUNING.totalParts -
+          this.militarySatelliteState.removedParts,
+        currentPart: militarySatellitePart,
+        tearProgress: round(militarySatelliteProgress, 4),
+        currentPartExcessImpulse: round(
+          this.militarySatelliteState.currentPartExcessImpulse,
+          3,
+        ),
+        requiredExcessImpulse: round(
+          militarySatelliteRequiredExcessImpulse(
+            this.militarySatelliteState,
+            this.effectiveMilitarySatelliteTuning(),
           ),
           3,
         ),
+        minimumTension:
+          DEFAULT_MILITARY_SATELLITE_TUNING.minimumTension,
+        tensionQualified:
+          grappleTargetId === MILITARY_SATELLITE_ID &&
+          this.currentTension >
+            DEFAULT_MILITARY_SATELLITE_TUNING.minimumTension,
+        reattachCooldownS: round(
+          this.militarySatelliteState.reattachCooldownSeconds,
+          3,
+        ),
+        captured: this.militarySatelliteState.captured,
+        lastRemovedPartId:
+          this.militarySatelliteState.lastRemovedPartId,
+        position:
+          militarySatelliteBody === null
+            ? null
+            : this.vectorState(militarySatelliteBody.position),
+        screen:
+          militarySatelliteBody === null
+            ? null
+            : this.projectionState(
+                this.projectToScreen(
+                  militarySatelliteBody.position,
+                ),
+              ),
+        badge: {
+          visible: !this.militarySatelliteBadge.hidden,
+          text: this.militarySatelliteBadgeCount.textContent,
+          offscreen:
+            this.militarySatelliteBadge.classList.contains(
+              "is-offscreen",
+            ),
+        },
+        attackModifiers:
+          militarySatelliteAttackModifiers(
+            this.militarySatelliteState,
+          ),
+      },
+      defense: {
+        phase: this.missileState.phase,
+        elapsedS: round(this.missileState.elapsedSeconds, 3),
+        nextWarningInS: this.militarySatelliteState.captured
+          ? null
+          : round(
+              Math.max(
+                0,
+                this.missileState.nextLaunchAtSeconds -
+                  militaryMissileTuning.warningSeconds -
+                  this.missileState.elapsedSeconds,
+              ),
+              3,
+            ),
         warning: this.missileState.warning
           ? {
               missileId: this.missileState.warning.missileId,
@@ -1813,7 +2487,7 @@ export class OrbitHook3DScene implements SceneScreen {
               guidanceRemainingS: round(
                 Math.max(
                   0,
-                  DEFAULT_ORBIT_MISSILE_TUNING.guidanceSeconds -
+                  militaryMissileTuning.guidanceSeconds -
                     this.missileState.missile.ageSeconds,
                 ),
                 3,
@@ -1859,6 +2533,7 @@ export class OrbitHook3DScene implements SceneScreen {
             }
           : null,
         suppressNewWarnings:
+          this.militarySatelliteState.captured ||
           this.dangerExposureS > 0 ||
           this.missileWarningSuppressS > 0,
         warningSuppressRemainingS: round(
@@ -1920,13 +2595,14 @@ export class OrbitHook3DScene implements SceneScreen {
         remainingDeltaV: round(
           nitrogenDeltaVRemaining(
             this.nitrogenState,
-            NITROGEN_RECOVERY,
+            this.effectiveNitrogenTuning(),
           ),
           3,
         ),
         lastStopReason: this.nitrogenState.lastStopReason,
         acceleration: NITROGEN_RECOVERY.acceleration,
-        burnRatePerSecond: NITROGEN_RECOVERY.burnRatePerSecond,
+        burnRatePerSecond:
+          this.effectiveNitrogenTuning().burnRatePerSecond,
         lastEvent: this.lastNitrogenEvent,
       },
       driftSoftlock: {
@@ -2091,7 +2767,7 @@ export class OrbitHook3DScene implements SceneScreen {
             ORBIT_SPAWN_DENSITY_BUDGET.screen.markerMaximum,
         },
       },
-      targets: TARGETS.map((definition) => {
+      targets: ALL_TARGETS.map((definition) => {
         const body = this.bodyByIdOrNull(definition.id);
         const dimensions = targetDimensions(definition);
         const reachability =
@@ -2361,6 +3037,11 @@ export class OrbitHook3DScene implements SceneScreen {
   }
 
   private createInitialSimulation(): OrbitSimulationState {
+    const initialTargets = INITIAL_TARGETS.filter(
+      (target) =>
+        !this.bossStageEnabled ||
+        target.id !== MILITARY_SATELLITE_ID,
+    );
     const bodies: OrbitBody3D[] = [
       createCircularOrbitBody(
         {
@@ -2375,7 +3056,7 @@ export class OrbitHook3DScene implements SceneScreen {
       ),
       ...(this.driftSoftlockTestMode === "reserve"
         ? []
-        : INITIAL_TARGETS.map((target) =>
+        : initialTargets.map((target) =>
         createCircularOrbitBody(
           {
             id: target.id,
@@ -2383,7 +3064,7 @@ export class OrbitHook3DScene implements SceneScreen {
             radius: target.orbitRadius,
             angleRadians: this.driftSoftlockTestMode === "empty"
               ? Math.PI +
-                INITIAL_TARGETS.indexOf(target) * 0.002
+                initialTargets.indexOf(target) * 0.002
               : target.angleRadians,
             orbitNormal: target.orbitNormal,
             radialDirection: { x: 1, y: 0, z: 0 },
@@ -2431,12 +3112,23 @@ export class OrbitHook3DScene implements SceneScreen {
     this.flowMultiplier = 1;
     this.lastFlowEventAtS = null;
     this.collectionGoalReachedAtS = null;
-    this.durability = createDurabilityState(PLAYER_MAX_HULL, {
-      criticalThreshold: 1,
-    });
+    this.runProgression = this.services.run.rollbackStage();
+    this.bossStageState = createOrbitStageBossState(
+      resolveBossAutoSpawnSeconds(),
+    );
+    this.blueprintChoicesByTarget.clear();
+    this.bossSignalSpawned = false;
+    this.durability = createDurabilityState(
+      PLAYER_MAX_HULL + this.runModifiers().hullBonus,
+      { criticalThreshold: 1 },
+    );
     this.impactInvulnerabilityS = 0;
     this.missileWarningSuppressS = 0;
     this.missileState = createOrbitMissileState();
+    this.missileInterceptorCooldownS = 0;
+    this.militarySatelliteState =
+      createMilitarySatelliteState();
+    this.militarySatelliteBadgePulseS = 0;
     this.missileVisual.setEnabled(false);
     this.missileWarningLine.setEnabled(false);
     this.missileWarningMarker.setEnabled(false);
@@ -2478,11 +3170,12 @@ export class OrbitHook3DScene implements SceneScreen {
     this.lastDriftRescueAction = null;
     this.driftIndicator.hidden = true;
     this.feedbackPulseRemainingS = 0;
+    this.feedbackPulseWorldPosition = null;
     this.feedbackPulse.setEnabled(false);
     this.collectedCargoVisuals.forEach((cargo) =>
       cargo.setEnabled(false),
     );
-    TARGETS.forEach((definition) =>
+    ALL_TARGETS.forEach((definition) =>
       this.setTargetActive(
         definition.id,
         this.bodyByIdOrNull(definition.id) !== null,
@@ -2550,27 +3243,40 @@ export class OrbitHook3DScene implements SceneScreen {
     this.modalLayer.hidden = false;
     this.modalTitle.textContent =
       outcome === "complete"
-        ? "궤도 수집 완료"
+        ? this.bossStageEnabled
+          ? "중앙 코어 탈취"
+          : "궤도 수집 완료"
         : outcome === "failed"
-          ? "수집 목표 미달"
+          ? this.bossStageEnabled
+            ? "군사위성 탈취 실패"
+            : "수집 목표 미달"
           : this.durability.status === "destroyed"
             ? "MUNCH-01 파괴"
             : "궤도 상실";
     if (outcome === "complete") {
       this.modalCopy.textContent =
-        `자원 ${this.resources}/${this.collectionGoal}, 흡수 ${this.collectionCount}회, ` +
-        `점수 ${this.score}로 ${this.stageProfile.displayName} 구간을 완료했습니다.`;
+        this.bossStageEnabled
+          ? `군사위성 부품 5/5와 중앙 코어를 확보했습니다. 조립 Lv.${this.runProgression.assemblyLevel}, ` +
+            `청사진 ${Object.values(this.runProgression.upgradeRanks).reduce((sum, rank) => sum + rank, 0)} · ` +
+            `폐기물 보너스 ${this.resources}/${this.collectionGoal} · 점수 ${this.score}.`
+          : `자원 ${this.resources}/${this.collectionGoal}, 흡수 ${this.collectionCount}회, ` +
+            `점수 ${this.score}로 ${this.stageProfile.displayName} 구간을 완료했습니다.`;
     } else if (outcome === "failed") {
       this.modalCopy.textContent =
-        `자원 ${this.resources}/${this.collectionGoal}. 먹이는 끝까지 당겨 흡수하고 ` +
-        "황색 앵커와 미사일은 충돌 전에 피해야 합니다.";
+        this.bossStageEnabled
+          ? `시간 안에 중앙 코어를 탈취하지 못했습니다. 부품 ${this.militarySatelliteState.removedParts}/5, 조립 Lv.${this.runProgression.assemblyLevel}.`
+          : `자원 ${this.resources}/${this.collectionGoal}. 먹이는 끝까지 당겨 흡수하고 ` +
+            "황색 앵커와 미사일은 충돌 전에 피해야 합니다.";
     } else {
       this.modalCopy.textContent =
         this.durability.status === "destroyed"
           ? "금지 앵커 또는 지구 방위 미사일 충돌로 내구도가 소진됐습니다."
           : "갈고리 반동으로 안전 궤도를 벗어났습니다.";
     }
-    this.modalPrimary.textContent = "3D 다시 시작";
+    this.modalPrimary.textContent =
+      outcome === "complete" && this.bossStageEnabled
+        ? "런 결과 보기"
+        : "3D 다시 시작";
     this.lastTransition = outcome;
     this.services.audio.playCue(outcome === "complete" ? "event" : "impact");
   }
@@ -2677,7 +3383,7 @@ export class OrbitHook3DScene implements SceneScreen {
 
   private updateNitrogenPickupGuarantee(): boolean {
     const player = this.playerBody();
-    const activeNitrogenBodies = TARGETS.flatMap((definition) => {
+    const activeNitrogenBodies = this.directorTargets().flatMap((definition) => {
       if (definition.visualKind !== "nitrogen") return [];
       const body = this.bodyByIdOrNull(definition.id);
       return body === null ||
@@ -2743,7 +3449,7 @@ export class OrbitHook3DScene implements SceneScreen {
     }
 
     const player = this.playerBody();
-    const available = TARGETS.flatMap((definition) => {
+    const available = this.directorTargets().flatMap((definition) => {
       if (definition.interaction !== "anchor") return [];
       const body = this.bodyByIdOrNull(definition.id);
       if (
@@ -2835,7 +3541,7 @@ export class OrbitHook3DScene implements SceneScreen {
 
   private updateDriftReachability(): void {
     const communicatedTargetIds = new Set<string>();
-    for (const definition of TARGETS) {
+    for (const definition of this.directorTargets()) {
       const body = this.bodyByIdOrNull(definition.id);
       if (
         body === null ||
@@ -2855,9 +3561,9 @@ export class OrbitHook3DScene implements SceneScreen {
     this.driftReachability = evaluateDriftReachability(
       this.simulation,
       PLAYER_ID,
-      TARGETS.map((definition) => ({
+      this.directorTargets().map((definition) => ({
         id: definition.id,
-        role: definition.interaction,
+        role: targetReadabilityRole(definition),
         active:
           this.bodyByIdOrNull(definition.id) !== null &&
           !this.driftPendingOffers.has(definition.id),
@@ -2954,7 +3660,7 @@ export class OrbitHook3DScene implements SceneScreen {
         ...this.driftRescueTargetIds,
       ].filter((id): id is string => typeof id === "string"),
     );
-    const candidates = TARGETS.map((definition) => {
+    const candidates = this.directorTargets().map((definition) => {
       const body = this.bodyByIdOrNull(definition.id);
       const projection =
         body === null
@@ -2962,7 +3668,7 @@ export class OrbitHook3DScene implements SceneScreen {
           : this.projectToScreen(body.position);
       return {
         id: definition.id,
-        role: definition.interaction,
+        role: targetReadabilityRole(definition),
         active: body !== null,
         reserve: definition.reserve,
         visible: projection?.visible ?? false,
@@ -2994,7 +3700,7 @@ export class OrbitHook3DScene implements SceneScreen {
       if (definition === undefined) continue;
       const placement = driftRescuePlacement(
         player,
-        definition.interaction,
+        targetReadabilityRole(definition),
         PHYSICS,
       );
       const rebased: OrbitBody3D = {
@@ -3187,14 +3893,20 @@ export class OrbitHook3DScene implements SceneScreen {
   }
 
   private resolveTargetContacts(): void {
-    for (const definition of TARGETS) {
+    for (const definition of ALL_TARGETS) {
       if (this.driftPendingOffers.has(definition.id)) continue;
       const target = this.bodyByIdOrNull(definition.id);
       if (target === null) continue;
+      if (
+        definition.id === MILITARY_SATELLITE_ID &&
+        this.militarySatelliteState.captured
+      ) {
+        continue;
+      }
       const player = this.playerBody();
       const dimensions = targetDimensions(definition);
 
-      if (definition.interaction === "food") {
+      if (definition.interaction !== "anchor") {
         const hook = this.simulation.hook;
         const intakeArmed =
           this.grappleState === "latched" &&
@@ -3210,11 +3922,21 @@ export class OrbitHook3DScene implements SceneScreen {
           FOOD_INTAKE_TOLERANCE,
         );
         if (contact.isContact) {
-          this.absorbTarget(definition);
+          if (definition.interaction === "food") {
+            this.absorbTarget(definition);
+          } else {
+            this.collectSpecialTarget(definition);
+          }
           return;
         }
         continue;
       }
+
+      // The stage boss is a dismantle target rather than a generic impact
+      // anchor. Its missiles and tension loop provide the danger; treating
+      // the large virtual hull as a collision sphere made later re-hooks
+      // deal unavoidable damage while the bodies were still close.
+      if (definition.id === MILITARY_SATELLITE_ID) continue;
 
       const approach = computeCollisionApproach(
         player,
@@ -3255,6 +3977,11 @@ export class OrbitHook3DScene implements SceneScreen {
     const playerBefore = this.playerBody();
     const now = this.simulation.elapsedSeconds;
     const nitrogenFuelBefore = this.nitrogenState.fuel;
+    const modifiers = this.runModifiers();
+    const nitrogenYield =
+      definition.nitrogenYield > 0
+        ? definition.nitrogenYield + modifiers.nitrogenPickupBonus
+        : 0;
 
     this.pointerHeld = false;
     this.releaseGrapple("absorbed");
@@ -3273,17 +4000,18 @@ export class OrbitHook3DScene implements SceneScreen {
     } else {
       const continuedFlow =
         this.lastFlowEventAtS !== null &&
-        now - this.lastFlowEventAtS <= FLOW_WINDOW_SECONDS;
+        now - this.lastFlowEventAtS <=
+          this.effectiveFlowWindowSeconds();
       this.flowMultiplier = continuedFlow
         ? Math.min(FLOW_MAX, this.flowMultiplier + FLOW_STEP)
         : 1;
       this.lastFlowEventAtS = now;
     }
     this.resources += definition.resourceYield;
-    if (definition.nitrogenYield > 0) {
+    if (nitrogenYield > 0) {
       this.nitrogenState = refillNitrogen(
         this.nitrogenState,
-        definition.nitrogenYield,
+        nitrogenYield,
       );
       this.lastNitrogenEvent = {
         atS: now,
@@ -3293,6 +4021,13 @@ export class OrbitHook3DScene implements SceneScreen {
         targetId: definition.id,
       };
     }
+    const assembly = advanceOrbitAssembly(this.runProgression, {
+      progress: Math.max(1, definition.resourceYield),
+      affinity: this.materialAffinityFor(definition),
+      optionalResourceBonus: definition.resourceYield,
+    });
+    this.runProgression = assembly.state;
+    this.services.run.replaceState(this.runProgression);
     this.collectionCount += 1;
     if (
       this.resources >= this.collectionGoal &&
@@ -3301,13 +4036,16 @@ export class OrbitHook3DScene implements SceneScreen {
       this.collectionGoalReachedAtS = now;
     }
     this.score += Math.round(
-      definition.resourceYield * 100 * this.flowMultiplier,
+      definition.resourceYield *
+        100 *
+        this.flowMultiplier *
+        modifiers.scoreMultiplier,
     );
     this.lastCollection = {
       atS: now,
       targetId: definition.id,
       resourceYield: definition.resourceYield,
-      nitrogenYield: definition.nitrogenYield,
+      nitrogenYield,
       nitrogenFuelBefore,
       nitrogenFuelAfter: this.nitrogenState.fuel,
       playerMassBefore: playerBefore.mass,
@@ -3333,14 +4071,14 @@ export class OrbitHook3DScene implements SceneScreen {
       cargo.setEnabled(index < Math.min(6, this.collectionCount));
     });
     this.startFeedbackPulse(
-      definition.nitrogenYield > 0 ? "#63e8ff" : "#5dffca",
+      nitrogenYield > 0 ? "#63e8ff" : "#5dffca",
     );
     this.services.audio.playCue("collect");
     this.services.toast(
       `${definition.label} 흡수 · 자원 +${definition.resourceYield}${
-        definition.nitrogenYield > 0
+        nitrogenYield > 0
           ? ` · N₂ +${Math.min(
-              definition.nitrogenYield,
+              nitrogenYield,
               this.nitrogenState.fuel - nitrogenFuelBefore,
             ).toFixed(0)}`
           : ""
@@ -3348,15 +4086,36 @@ export class OrbitHook3DScene implements SceneScreen {
       2200,
     );
 
+    if (assembly.levelsGained > 0) {
+      this.services.announce(
+        `조립 Lv.${this.runProgression.assemblyLevel} · 청사진 선택 신호 포착`,
+        { durationMs: 3000, cue: "event" },
+      );
+      this.spawnPendingBlueprintChoice();
+    }
+
     if (
+      !this.bossStageEnabled &&
       this.resources >= this.collectionGoal &&
       now >= this.extractionUnlockSeconds
     ) {
       this.finishRun("complete");
-    } else if (this.resources >= this.collectionGoal) {
+    } else if (
+      !this.bossStageEnabled &&
+      this.resources >= this.collectionGoal
+    ) {
       this.services.toast(
         `자원 목표 확보 · ${Math.max(0, this.extractionUnlockSeconds - now).toFixed(1)}초까지 생존`,
         2600,
+      );
+    } else if (
+      this.bossStageEnabled &&
+      this.resources >= this.collectionGoal &&
+      this.collectionGoalReachedAtS === now
+    ) {
+      this.services.toast(
+        "폐기물 20 보너스 확보 · 클리어 조건은 군사위성 코어 5/5",
+        3000,
       );
     }
   }
@@ -3425,6 +4184,7 @@ export class OrbitHook3DScene implements SceneScreen {
     playerStart: OrbitBody3D,
     playerEnd: OrbitBody3D,
   ): void {
+    const missileTuning = this.militarySatelliteMissileTuning();
     const result = advanceOrbitMissileState(this.missileState, {
       deltaSeconds: deltaS,
       playerStart: {
@@ -3440,13 +4200,167 @@ export class OrbitHook3DScene implements SceneScreen {
           TUNING.objectScales.playerDrone.collisionRadius,
       },
       suppressNewWarnings:
+        this.militarySatelliteState.captured ||
+        (this.bossStageEnabled &&
+          this.bossStageState.phase !== "active") ||
         this.dangerExposureS > 0 ||
         this.missileWarningSuppressS > 0,
-    });
+    }, missileTuning);
     this.missileState = result.state;
     result.events.forEach((event) =>
       this.handleEarthDefenseEvent(event),
     );
+    this.tryInterceptEarthDefenseMissile();
+  }
+
+  private tryInterceptEarthDefenseMissile(): void {
+    const missile = this.missileState.missile;
+    if (
+      missile === null ||
+      !this.runModifiers().missileInterceptor ||
+      this.missileInterceptorCooldownS > 0
+    ) {
+      return;
+    }
+    const distance = magnitudeVector3(
+      subtractVector3(
+        missile.position,
+        this.playerBody().position,
+      ),
+    );
+    if (distance > MISSILE_INTERCEPT_RANGE_GU) return;
+
+    this.missileState = {
+      ...this.missileState,
+      phase: "waiting",
+      nextLaunchAtSeconds:
+        this.missileState.elapsedSeconds +
+        this.militarySatelliteMissileTuning().launchIntervalSeconds,
+      warning: null,
+      missile: null,
+      detonation: null,
+      lastEvent: null,
+    };
+    this.missileInterceptorCooldownS =
+      MISSILE_INTERCEPT_COOLDOWN_SECONDS;
+    this.missileVisual.setEnabled(false);
+    this.missileTrailLine.setEnabled(false);
+    this.lastTransition = `missile-intercepted:${missile.id}`;
+    this.services.announce(
+      `미사일 포드 자동 요격 · 재장전 ${MISSILE_INTERCEPT_COOLDOWN_SECONDS}초`,
+      { durationMs: 2400, cue: "event" },
+    );
+  }
+
+  private militarySatelliteMissileTuning(): OrbitMissileTuning {
+    const modifiers = militarySatelliteAttackModifiers(
+      this.militarySatelliteState,
+    );
+    return {
+      ...DEFAULT_ORBIT_MISSILE_TUNING,
+      warningSeconds: modifiers.warningSeconds,
+      warningPredictionLeadSeconds:
+        modifiers.warningPredictionLeadSeconds,
+      launchIntervalSeconds: modifiers.launchIntervalSeconds,
+      maximumTurnRadiansPerSecond:
+        DEFAULT_ORBIT_MISSILE_TUNING.maximumTurnRadiansPerSecond *
+        modifiers.maximumTurnMultiplier,
+    };
+  }
+
+  private advanceMilitarySatellite(
+    deltaS: number,
+    hookForces: HookForcePair | null,
+  ): void {
+    const latchedToSatellite =
+      this.grappleState === "latched" &&
+      this.simulation.hook?.bodyBId === MILITARY_SATELLITE_ID;
+    const result = advanceMilitarySatelliteState(
+      this.militarySatelliteState,
+      {
+        deltaSeconds: deltaS,
+        latchedToSatellite,
+        tension: latchedToSatellite
+          ? (hookForces?.tension ?? 0)
+          : 0,
+      },
+      this.effectiveMilitarySatelliteTuning(),
+    );
+    this.militarySatelliteState = result.state;
+    if (result.shouldReleaseHook && latchedToSatellite) {
+      this.releaseGrapple("military-part-removed");
+    }
+    if (result.event !== null) {
+      this.handleMilitarySatellitePartRemoved(result.event);
+    }
+  }
+
+  private handleMilitarySatellitePartRemoved(
+    event: MilitarySatellitePartRemovedEvent,
+  ): void {
+    const satellite = this.bodyByIdOrNull(MILITARY_SATELLITE_ID);
+    this.militarySatelliteBadgePulseS = 0.7;
+    if (satellite !== null) {
+      this.startFeedbackPulse("#ffb21c", satellite.position);
+    }
+    this.score += event.captured ? 1000 : 250;
+    const moduleWasInstalled =
+      this.runProgression.installedMilitaryModules.includes(
+        event.part.id,
+      );
+    this.runProgression = installOrbitMilitaryModule(
+      this.runProgression,
+      event.part.id,
+    );
+    this.services.run.replaceState(this.runProgression);
+    if (event.part.id === "outer-armor" && !moduleWasInstalled) {
+      this.durability = createDurabilityState(
+        this.durability.maximum + 1,
+        {
+          current: this.durability.current + 1,
+          criticalThreshold: 1,
+        },
+      );
+    }
+    this.lastTransition =
+      `military-part-removed:${event.part.id}:${event.removedParts}/` +
+      `${DEFAULT_MILITARY_SATELLITE_TUNING.totalParts}`;
+    this.services.audio.playCue(event.captured ? "collect" : "event");
+    this.services.toast(
+      event.captured
+        ? `중앙 코어 탈취 · ${event.removedParts}/${DEFAULT_MILITARY_SATELLITE_TUNING.totalParts} · 궤도 방위망 정지`
+        : `${event.part.message} · ${event.removedParts}/${DEFAULT_MILITARY_SATELLITE_TUNING.totalParts}`,
+      event.captured ? 3200 : 2200,
+    );
+
+    if (!event.captured) return;
+
+    this.missileState = {
+      ...this.missileState,
+      phase: "waiting",
+      nextLaunchAtSeconds: Number.MAX_SAFE_INTEGER,
+      warning: null,
+      missile: null,
+      detonation: null,
+      lastEvent: null,
+    };
+    this.missileWarningLine.setEnabled(false);
+    this.missileWarningMarker.setEnabled(false);
+    this.missileLaunchMarker.setEnabled(false);
+    this.missileVisual.setEnabled(false);
+    this.missileTrailLine.setEnabled(false);
+    this.missileDetonation.setEnabled(false);
+    if (this.bossStageEnabled) {
+      this.runProgression = bankOrbitNextStageAssemblyBonus(
+        this.runProgression,
+        this.resources,
+      );
+      this.services.run.replaceState(this.runProgression);
+      this.bossStageState = captureOrbitStageBoss(
+        this.bossStageState,
+      );
+      this.finishRun("complete");
+    }
   }
 
   private handleEarthDefenseEvent(event: OrbitMissileEvent): void {
@@ -3454,7 +4368,7 @@ export class OrbitHook3DScene implements SceneScreen {
       this.lastTransition = `missile-warning:${event.missileId}`;
       this.services.audio.playCue("alert");
       this.services.toast(
-        "⚠ 지구 방위군 발사 예고 · 갈고리로 진행 방향을 바꾸세요",
+        "⚠ 군사위성 조준 · 갈고리로 진행 방향을 바꾸세요",
         2600,
       );
       return;
@@ -3570,9 +4484,17 @@ export class OrbitHook3DScene implements SceneScreen {
     }
   }
 
-  private startFeedbackPulse(hex: string): void {
+  private startFeedbackPulse(
+    hex: string,
+    worldPosition: PhysicsVector3 | null = null,
+  ): void {
+    this.feedbackPulseWorldPosition =
+      worldPosition === null ? null : { ...worldPosition };
     this.feedbackPulse.position.copyFrom(
-      toBabylon(this.playerBody().position),
+      toBabylon(
+        this.feedbackPulseWorldPosition ??
+          this.playerBody().position,
+      ),
     );
     this.feedbackPulse.scaling.setAll(0.8);
     const pulseColor = color(hex);
@@ -3594,12 +4516,16 @@ export class OrbitHook3DScene implements SceneScreen {
     );
     const progress = 1 - this.feedbackPulseRemainingS / 0.55;
     this.feedbackPulse.position.copyFrom(
-      toBabylon(this.playerBody().position),
+      toBabylon(
+        this.feedbackPulseWorldPosition ??
+          this.playerBody().position,
+      ),
     );
     this.feedbackPulse.scaling.setAll(0.8 + progress * 2.5);
     this.feedbackPulseMaterial.alpha = (1 - progress) * 0.82;
     if (this.feedbackPulseRemainingS <= 0) {
       this.feedbackPulse.setEnabled(false);
+      this.feedbackPulseWorldPosition = null;
     }
   }
 
@@ -3625,6 +4551,23 @@ export class OrbitHook3DScene implements SceneScreen {
       this.lastTransition = "hook-missed";
       return;
     }
+    if (selected === MILITARY_SATELLITE_ID) {
+      if (this.militarySatelliteState.captured) {
+        this.lastTransition = "military-satellite-already-captured";
+        this.services.toast("군사위성 코어 탈취 완료", 1400);
+        return;
+      }
+      if (
+        this.militarySatelliteState.reattachCooldownSeconds > 0
+      ) {
+        this.lastTransition = "military-satellite-reattach-cooldown";
+        this.services.toast(
+          `갈고리 재동기화 ${this.militarySatelliteState.reattachCooldownSeconds.toFixed(1)}초`,
+          1200,
+        );
+        return;
+      }
+    }
     const player = this.playerBody();
     const target = this.bodyByIdOrNull(selected);
     if (
@@ -3638,7 +4581,10 @@ export class OrbitHook3DScene implements SceneScreen {
     const distance = magnitudeVector3(
       subtractVector3(target.position, player.position),
     );
-    if (distance > HOOK_RANGE || this.isEarthOccluded(target.position)) {
+    if (
+      distance > this.effectiveHookRange() ||
+      this.isEarthOccluded(target.position)
+    ) {
       this.lastTransition = "hook-blocked";
       return;
     }
@@ -3648,7 +4594,6 @@ export class OrbitHook3DScene implements SceneScreen {
     }
     this.grappleState = "flying";
     this.orientPlayer();
-    this.updateNitrogenVisual();
     this.hookFlightElapsedS = 0;
     this.hookFlightStart = { ...player.position };
     this.hookFlightEnd = { ...target.position };
@@ -3656,7 +4601,7 @@ export class OrbitHook3DScene implements SceneScreen {
       TUNING.hook.targetFlightTimeSeconds.min,
       Math.min(
         TUNING.hook.targetFlightTimeSeconds.max,
-        distance / HOOK_FLIGHT_SPEED,
+        distance / this.effectiveHookFlightSpeed(),
       ),
     );
     this.lastTransition = `hook-fired:${selected}`;
@@ -3685,7 +4630,7 @@ export class OrbitHook3DScene implements SceneScreen {
     const distance = magnitudeVector3(
       subtractVector3(target.position, player.position),
     );
-    if (distance > HOOK_RANGE) {
+    if (distance > this.effectiveHookRange()) {
       this.releaseGrapple("target-left-range");
       return;
     }
@@ -3697,10 +4642,10 @@ export class OrbitHook3DScene implements SceneScreen {
         this.minimumRopeLengthFor(this.pendingTargetId),
         distance,
       ),
-      reelSpeed: HOOK_REEL_SPEED,
+      reelSpeed: this.effectiveReelSpeed(),
       stiffness: HOOK_STIFFNESS,
       damping: HOOK_DAMPING,
-      ...(TARGET_BY_ID.get(this.pendingTargetId)?.interaction === "food"
+      ...(TARGET_BY_ID.get(this.pendingTargetId)?.interaction !== "anchor"
         ? {
             tangentialCapture: {
               timeConstantSeconds:
@@ -3933,13 +4878,14 @@ export class OrbitHook3DScene implements SceneScreen {
 
     this.orientPlayer();
     this.updateVelocityIndicator();
+    this.updateNitrogenVisual();
     this.spinTargets(deltaS);
     this.updateSceneryVisuals(deltaS);
     this.updateMissileVisuals();
 
     if (!this.pointerInitialized) {
       const rect = this.canvas.getBoundingClientRect();
-      const preferredBody = TARGETS.map((definition) =>
+      const preferredBody = ALL_TARGETS.map((definition) =>
         this.bodyByIdOrNull(definition.id),
       ).find((body) => body !== null);
       const preferred =
@@ -3966,6 +4912,7 @@ export class OrbitHook3DScene implements SceneScreen {
     }
     this.updateTargetMarkers();
     this.updateDriftIndicator();
+    this.updateMilitarySatelliteBadge();
     this.updateLabels();
     this.updateAimVisual();
     this.updateRopeVisual();
@@ -4000,8 +4947,10 @@ export class OrbitHook3DScene implements SceneScreen {
     if (right.lengthSquared() < 1e-6) right = Vector3.Right();
     right.normalize();
     const up = Vector3.Cross(forward, right).normalize();
+    // These visuals are authored with their nose on local +Z. Babylon's
+    // FromLookDirectionLH rotates local -Z onto the supplied direction.
     this.playerVisual.rotationQuaternion =
-      Quaternion.FromLookDirectionLH(forward, up);
+      Quaternion.FromLookDirectionLH(forward.scale(-1), up);
   }
 
   private updateVelocityIndicator(): void {
@@ -4080,6 +5029,12 @@ export class OrbitHook3DScene implements SceneScreen {
       "is-depth-aligned",
       !hasProjectedDirection,
     );
+    this.velocityIndicatorReadout.textContent =
+      `지구 기준 ${speed.toFixed(1)}`;
+    this.velocityIndicator.setAttribute(
+      "aria-label",
+      `지구 기준 실제 속도 ${speed.toFixed(1)} GU/s 방향`,
+    );
     this.velocityIndicator.hidden = false;
   }
 
@@ -4108,24 +5063,37 @@ export class OrbitHook3DScene implements SceneScreen {
     if (right.lengthSquared() < 1e-6) right = Vector3.Right();
     right.normalize();
     const up = Vector3.Cross(gasDirection, right).normalize();
+    const emitterOffset =
+      TUNING.objectScales.playerDrone.collisionRadius * 0.82;
     this.nitrogenPlumeRoot.position.copyFrom(
-      toBabylon(player.position),
+      toBabylon(player.position).add(
+        gasDirection.scale(emitterOffset),
+      ),
     );
     this.nitrogenPlumeRoot.rotationQuaternion =
-      Quaternion.FromLookDirectionLH(gasDirection, up);
-    const pulse = 0.92 + Math.sin(this.visualElapsedS * 34) * 0.08;
+      Quaternion.FromLookDirectionLH(gasDirection.scale(-1), up);
+    const pulse = 0.94 + Math.sin(this.visualElapsedS * 34) * 0.06;
     this.nitrogenPlumeRoot.scaling.set(
       pulse,
       pulse,
-      0.9 + pulse * 0.12,
+      0.96 + pulse * 0.08,
     );
     this.nitrogenPlumeMaterial.alpha =
-      0.62 + Math.sin(this.visualElapsedS * 41) * 0.1;
+      0.46 + Math.sin(this.visualElapsedS * 41) * 0.08;
+    this.nitrogenPlumeCoreMaterial.alpha =
+      0.84 + Math.sin(this.visualElapsedS * 47) * 0.1;
+    this.nitrogenPlumePuffs.forEach((puff, index) => {
+      const travel =
+        (this.visualElapsedS * 18 + index * 2.25) % 11.25;
+      const width = 0.5 + travel * 0.1;
+      puff.position.set(0, 0, 0.8 + travel);
+      puff.scaling.set(width, width, 0.75 + travel * 0.08);
+    });
     this.nitrogenPlumeRoot.setEnabled(true);
   }
 
   private spinTargets(deltaS: number): void {
-    TARGETS.forEach((definition, index) => {
+    ALL_TARGETS.forEach((definition, index) => {
       const visual = this.targetVisuals.get(definition.id);
       if (!visual) return;
       const direction = index % 2 === 0 ? 1 : -1;
@@ -4299,12 +5267,12 @@ export class OrbitHook3DScene implements SceneScreen {
     const focusTargetId = this.focusTargetId();
     const grappleTargetId =
       this.simulation.hook?.bodyBId ?? this.pendingTargetId;
-    return TARGETS.map((definition) => {
+    return ALL_TARGETS.map((definition) => {
       const body = this.bodyByIdOrNull(definition.id);
       if (body === null) {
         return {
           id: definition.id,
-          role: definition.interaction,
+          role: targetReadabilityRole(definition),
           worldDistance: 0,
           screen: { x: 0, y: 0 },
           apparentRadiusPx: 0,
@@ -4328,7 +5296,7 @@ export class OrbitHook3DScene implements SceneScreen {
         : 0;
       return {
         id: definition.id,
-        role: definition.interaction,
+        role: targetReadabilityRole(definition),
         worldDistance: magnitudeVector3(
           subtractVector3(body.position, player.position),
         ),
@@ -4354,7 +5322,7 @@ export class OrbitHook3DScene implements SceneScreen {
     const selection = selectOrbitTargetIndicators(
       this.targetReadabilityCandidates(),
       {
-        hookRange: HOOK_RANGE,
+        hookRange: this.effectiveHookRange(),
         markerBudget:
           ORBIT_SPAWN_DENSITY_BUDGET.screen.markerMaximum,
         labelBudget: 1,
@@ -4372,7 +5340,7 @@ export class OrbitHook3DScene implements SceneScreen {
     this.visibleTargetMarkerIds.clear();
     this.targetMarkerDistanceBands.clear();
 
-    for (const definition of TARGETS) {
+    for (const definition of ALL_TARGETS) {
       const marker = this.targetMarkers.get(definition.id);
       const entry = markerEntries.get(definition.id);
       const body = this.bodyByIdOrNull(definition.id);
@@ -4557,6 +5525,152 @@ export class OrbitHook3DScene implements SceneScreen {
     this.driftIndicator.hidden = false;
   }
 
+  private updateMilitarySatelliteBadge(): void {
+    const body = this.bodyByIdOrNull(MILITARY_SATELLITE_ID);
+    if (body === null) {
+      this.militarySatelliteBadge.hidden = true;
+      return;
+    }
+
+    const totalParts =
+      DEFAULT_MILITARY_SATELLITE_TUNING.totalParts;
+    const removedParts = this.militarySatelliteState.removedParts;
+    const currentPart = militarySatelliteCurrentPart(
+      this.militarySatelliteState,
+    );
+    const progress = militarySatelliteTearProgress(
+      this.militarySatelliteState,
+      this.effectiveMilitarySatelliteTuning(),
+    );
+    const latched =
+      this.grappleState === "latched" &&
+      this.simulation.hook?.bodyBId === MILITARY_SATELLITE_ID;
+    const straining =
+      latched &&
+      this.currentTension >
+        DEFAULT_MILITARY_SATELLITE_TUNING.minimumTension;
+    const label =
+      this.militarySatelliteBadge.querySelector<HTMLElement>("span");
+    const arrow =
+      this.militarySatelliteBadge.querySelector<HTMLElement>("i");
+    if (label !== null) {
+      label.textContent = this.militarySatelliteState.captured
+        ? "탈취 완료"
+        : latched
+          ? (currentPart?.label ?? "군사위성")
+          : "군사위성";
+    }
+    this.militarySatelliteBadgeCount.textContent =
+      `${removedParts}/${totalParts}`;
+    this.militarySatelliteTearFill.style.width =
+      `${(progress * 100).toFixed(1)}%`;
+    this.militarySatelliteBadge.style.setProperty(
+      "--tear-progress",
+      `${(progress * 100).toFixed(1)}%`,
+    );
+    this.militarySatelliteBadge.classList.toggle(
+      "is-latched",
+      latched,
+    );
+    this.militarySatelliteBadge.classList.toggle(
+      "is-straining",
+      straining,
+    );
+    this.militarySatelliteBadge.classList.toggle(
+      "is-captured",
+      this.militarySatelliteState.captured,
+    );
+
+    const rect = this.canvas.getBoundingClientRect();
+    const projection = this.projectToScreen(body.position);
+    const centerX = rect.width * 0.5;
+    const centerY = rect.height * 0.5;
+    let directionX = projection.x - centerX;
+    let directionY = projection.y - centerY;
+    if (
+      !Number.isFinite(directionX) ||
+      !Number.isFinite(directionY) ||
+      Math.hypot(directionX, directionY) < 1
+    ) {
+      const camera = this.activeCamera();
+      const relative = toBabylon(body.position).subtract(
+        camera.position,
+      );
+      directionX = Vector3.Dot(
+        relative,
+        camera.getDirection(Vector3.Right()),
+      );
+      directionY = -Vector3.Dot(
+        relative,
+        camera.getDirection(Vector3.Up()),
+      );
+    }
+    if (Math.hypot(directionX, directionY) < 1) directionY = -1;
+
+    const offscreen = !projection.visible || projection.occluded;
+    const marginX = 76;
+    const marginTop = 116;
+    const marginBottom = 112;
+    let badgeX = clamp(
+      projection.x,
+      marginX,
+      Math.max(marginX, rect.width - marginX),
+    );
+    let badgeY = clamp(
+      projection.y -
+        Math.max(
+          36,
+          this.targetApparentRadiusPixels(
+            TARGET_BY_ID.get(MILITARY_SATELLITE_ID)!,
+            body.position,
+          ) + 18,
+        ),
+      marginTop,
+      Math.max(marginTop, rect.height - marginBottom),
+    );
+    if (offscreen) {
+      const horizontalScale =
+        (rect.width * 0.5 - marginX) /
+        Math.max(1, Math.abs(directionX));
+      const verticalScale =
+        (rect.height * 0.5 - marginBottom) /
+        Math.max(1, Math.abs(directionY));
+      const edgeScale = Math.max(
+        0,
+        Math.min(horizontalScale, verticalScale),
+      );
+      badgeX = centerX + directionX * edgeScale;
+      badgeY = centerY + directionY * edgeScale;
+    }
+    this.militarySatelliteBadge.style.left =
+      `${badgeX.toFixed(1)}px`;
+    this.militarySatelliteBadge.style.top =
+      `${badgeY.toFixed(1)}px`;
+    this.militarySatelliteBadge.classList.toggle(
+      "is-offscreen",
+      offscreen,
+    );
+    this.militarySatelliteBadge.classList.toggle(
+      "is-breaking",
+      this.militarySatelliteBadgePulseS > 0 && !offscreen,
+    );
+    if (arrow !== null) {
+      arrow.style.transform =
+        `rotate(${(
+          Math.atan2(directionY, directionX) *
+            (180 / Math.PI) +
+          90
+        ).toFixed(1)}deg)`;
+    }
+    this.militarySatelliteBadge.setAttribute(
+      "aria-label",
+      this.militarySatelliteState.captured
+        ? `군사위성 부품 ${removedParts}/${totalParts}, 탈취 완료`
+        : `군사위성 뜯은 부품 ${removedParts}/${totalParts}, ${currentPart?.label ?? "현재 부품"} 진행도 ${Math.round(progress * 100)}퍼센트`,
+    );
+    this.militarySatelliteBadge.hidden = false;
+  }
+
   private updateLabels(): void {
     const focusTargetId =
       this.focusTargetId() ??
@@ -4577,9 +5691,13 @@ export class OrbitHook3DScene implements SceneScreen {
     );
     const cameraUp = camera.getDirection(Vector3.Up()).normalize();
 
-    for (const definition of TARGETS) {
+    for (const definition of ALL_TARGETS) {
       const label = this.targetLabels.get(definition.id);
       if (!label) continue;
+      if (definition.id === MILITARY_SATELLITE_ID) {
+        label.setEnabled(false);
+        continue;
+      }
       const body = this.bodyByIdOrNull(definition.id);
       if (body === null || definition.id !== focusTargetId) {
         label.setEnabled(false);
@@ -4667,7 +5785,7 @@ export class OrbitHook3DScene implements SceneScreen {
       right.normalize();
       const up = Vector3.Cross(forward, right).normalize();
       this.missileVisual.rotationQuaternion =
-        Quaternion.FromLookDirectionLH(forward, up);
+        Quaternion.FromLookDirectionLH(forward.scale(-1), up);
       this.missileVisual.setEnabled(true);
 
       if (!this.paused && this.screenshotLayer.hidden) {
@@ -4738,7 +5856,7 @@ export class OrbitHook3DScene implements SceneScreen {
         !pickedCandidate.occluded &&
         classifyOrbitTargetDistance(
           pickedCandidate.worldDistance,
-          HOOK_RANGE,
+          this.effectiveHookRange(),
           DEFAULT_ORBIT_TARGET_READABILITY_CONFIG.nearOutMargin,
         ) !== "far"
       ) {
@@ -4750,7 +5868,7 @@ export class OrbitHook3DScene implements SceneScreen {
       candidates,
       this.pointerCanvas,
       {
-        hookRange: HOOK_RANGE,
+        hookRange: this.effectiveHookRange(),
         focusedTargetId: this.selectedTarget,
       },
     );
@@ -4779,7 +5897,7 @@ export class OrbitHook3DScene implements SceneScreen {
         ? null
         : classifyOrbitTargetDistance(
             selectedDistance,
-            HOOK_RANGE,
+            this.effectiveHookRange(),
             DEFAULT_ORBIT_TARGET_READABILITY_CONFIG.nearOutMargin,
           );
     if (this.selectedTarget !== null && selectedBody === null) {
@@ -4805,7 +5923,9 @@ export class OrbitHook3DScene implements SceneScreen {
       const roundedDistance =
         selectedDistance === null ? null : Math.round(selectedDistance);
       const roleText =
-        selectedDefinition?.interaction === "anchor"
+        this.selectedTarget === MILITARY_SATELLITE_ID
+          ? `군사위성 ${this.militarySatelliteState.removedParts}/${DEFAULT_MILITARY_SATELLITE_TUNING.totalParts}`
+          : selectedDefinition?.interaction === "anchor"
           ? "금지 앵커"
           : selectedDefinition
             ? "먹이"
@@ -4876,7 +5996,7 @@ export class OrbitHook3DScene implements SceneScreen {
       const target = toBabylon(selectedBody.position);
       const definition = TARGET_BY_ID.get(this.selectedTarget);
       const distance = Vector3.Distance(player, target);
-      const inRange = distance <= HOOK_RANGE;
+      const inRange = distance <= this.effectiveHookRange();
       this.aimLine = MeshBuilder.CreateLines(
         "orbit-3d-aim-line",
         { points: [player, target], instance: this.aimLine },
@@ -5019,6 +6139,12 @@ export class OrbitHook3DScene implements SceneScreen {
       `${this.nitrogenState.phase}:${this.nitrogenState.fuel.toFixed(1)}:` +
       `${this.orbitSafety.forecast}:${this.orbitSafety.recoveryPhase}:${this.dangerExposureS.toFixed(2)}:` +
       `${this.recoveryAnchorId ?? "no-recovery-anchor"}:` +
+      `${this.runProgression.assemblyLevel}:${this.runProgression.assemblyProgress}:` +
+      `${this.runProgression.pendingBlueprintChoices}:${this.runProgression.installedMilitaryModules.join(",")}:` +
+      `${this.missileInterceptorCooldownS.toFixed(1)}:` +
+      `${Object.values(this.runProgression.upgradeRanks).join(",")}:${this.bossStageState.phase}:` +
+      `${this.militarySatelliteState.removedParts}:${this.militarySatelliteState.currentPartExcessImpulse.toFixed(2)}:` +
+      `${this.militarySatelliteState.reattachCooldownSeconds.toFixed(2)}:${this.militarySatelliteState.captured}:` +
       `${this.driftSoftlockState.stage}:${this.driftSoftlockState.strandedSeconds.toFixed(2)}:` +
       `${this.driftGuidanceTargetId ?? "no-drift-guidance"}`;
     if (
@@ -5052,7 +6178,15 @@ export class OrbitHook3DScene implements SceneScreen {
         )
       : null;
     const defenseReadout =
-      warningRemainingS !== null
+      this.militarySatelliteState.captured
+        ? "SECURED"
+        : this.bossStageEnabled &&
+            this.bossStageState.phase === "preparation"
+          ? "DORMANT"
+          : this.bossStageEnabled &&
+              this.bossStageState.phase === "signal-ready"
+            ? "CALL READY"
+        : warningRemainingS !== null
         ? `LOCK ${warningRemainingS.toFixed(1)}s`
         : missileDistance !== null
           ? `INBOUND ${missileDistance.toFixed(0)}`
@@ -5072,8 +6206,8 @@ export class OrbitHook3DScene implements SceneScreen {
       `${"◇".repeat(this.durability.maximum - this.durability.current)}`;
     this.hudTelemetry.innerHTML = `
       <div><span>${this.stageProfile.displayName}</span><b>${timerReadout}</b></div>
-      <div><span>SCRAP</span><b>${this.resources} / ${this.collectionGoal}</b></div>
-      <div><span>EXTRACT</span><b>${extractionReadout}${extractionReadout === "LOCKED" ? "" : "s"}</b></div>
+      <div><span>SCRAP${this.bossStageEnabled ? " BONUS" : ""}</span><b>${this.resources} / ${this.collectionGoal}</b></div>
+      <div><span>${this.bossStageEnabled ? "CORE" : "EXTRACT"}</span><b>${this.bossStageEnabled ? `${this.militarySatelliteState.removedParts}/5` : `${extractionReadout}${extractionReadout === "LOCKED" ? "" : "s"}`}</b></div>
       <div><span>DEFENSE</span><b>${defenseReadout}</b></div>
       <div><span>FLOW</span><b>×${this.flowMultiplier.toFixed(1)}</b></div>
       <div><span>SCORE</span><b>${this.score}</b></div>
@@ -5094,12 +6228,63 @@ export class OrbitHook3DScene implements SceneScreen {
       "aria-label",
       `선체 내구도 ${this.durability.current}/${this.durability.maximum}`,
     );
+    const assemblyRequirement = orbitAssemblyRequirement(
+      this.runProgression.assemblyLevel,
+    );
+    const assemblyPercent = clamp01(
+      this.runProgression.assemblyProgress / assemblyRequirement,
+    );
+    const blueprintChoices = [...this.blueprintChoicesByTarget]
+      .map(
+        ([targetId, choice]) =>
+          `${targetId === BLUEPRINT_CAPSULE_IDS[0] ? "A" : "B"} ${choice.label} Mk${this.runProgression.upgradeRanks[choice.id] + 1}`,
+      )
+      .join(" · ");
+    this.hudAssembly.innerHTML = `
+      <div><span>ASSEMBLY</span><b>Lv.${this.runProgression.assemblyLevel}</b></div>
+      <em><i style="width:${(assemblyPercent * 100).toFixed(1)}%"></i></em>
+      <small>${this.runProgression.assemblyProgress.toFixed(0)} / ${assemblyRequirement} · 구조 ${this.runProgression.materialAffinities.structure.toFixed(0)} · 회로 ${this.runProgression.materialAffinities.circuit.toFixed(0)} · 추진 ${this.runProgression.materialAffinities.propellant.toFixed(0)}</small>
+      ${blueprintChoices ? `<strong>${blueprintChoices}</strong>` : ""}
+    `;
+    this.hudAssembly.classList.toggle(
+      "has-choice",
+      this.blueprintChoicesByTarget.size > 0,
+    );
+    this.hudAssembly.setAttribute(
+      "aria-label",
+      `조립 레벨 ${this.runProgression.assemblyLevel}, 진행도 ${this.runProgression.assemblyProgress}/${assemblyRequirement}${blueprintChoices ? `, 선택지 ${blueprintChoices}` : ""}`,
+    );
+    const moduleSlots = [
+      ["sensor-panel", "SENSOR"],
+      ["outer-armor", "ARMOR"],
+      [
+        "missile-pod",
+        this.runProgression.installedMilitaryModules.includes(
+          "missile-pod",
+        )
+          ? this.missileInterceptorCooldownS > 0
+            ? `INT ${Math.ceil(this.missileInterceptorCooldownS)}s`
+            : "INT READY"
+          : "INTERCEPT",
+      ],
+      ["attitude-control", "ATTITUDE"],
+      ["central-core", "CORE"],
+    ] as const;
+    this.hudModules.innerHTML = `
+      <span>MIL MODULES</span>
+      <div>${moduleSlots
+        .map(
+          ([id, label]) =>
+            `<i class="${this.runProgression.installedMilitaryModules.includes(id) ? "is-installed" : ""}">${label}</i>`,
+        )
+        .join("")}</div>
+    `;
     const nitrogenPercent = clamp01(
       this.nitrogenState.fuel / this.nitrogenState.maxFuel,
     );
     const remainingDeltaV = nitrogenDeltaVRemaining(
       this.nitrogenState,
-      NITROGEN_RECOVERY,
+      this.effectiveNitrogenTuning(),
     );
     const nitrogenEligibility = this.nitrogenEligibility(
       this.orbitSafety,
@@ -5153,12 +6338,12 @@ export class OrbitHook3DScene implements SceneScreen {
     if (missileThreatActive) {
       this.missileAlert.innerHTML = warningRemainingS !== null
         ? `
-          <small>EARTH DEFENSE · TARGET LOCK</small>
+          <small>MIL-SAT DEFENSE · TARGET LOCK</small>
           <strong>MISSILE WARNING</strong>
           <span>${warningRemainingS.toFixed(1)}s · 갈고리로 궤도를 변경</span>
         `
         : `
-          <small>EARTH DEFENSE · INBOUND</small>
+          <small>MIL-SAT DEFENSE · INBOUND</small>
           <strong>MISSILE ${missileDistance?.toFixed(1)} GU</strong>
           <span>유도 한계 밖으로 급선회</span>
         `;
@@ -5180,6 +6365,16 @@ export class OrbitHook3DScene implements SceneScreen {
             CONTACT_TOLERANCE,
           )
         : null;
+    const militarySatelliteLatched =
+      this.grappleState === "latched" &&
+      targetId === MILITARY_SATELLITE_ID;
+    const militarySatellitePart = militarySatelliteCurrentPart(
+      this.militarySatelliteState,
+    );
+    const militarySatelliteProgress = militarySatelliteTearProgress(
+      this.militarySatelliteState,
+      this.effectiveMilitarySatelliteTuning(),
+    );
     const recoveryAnchorDefinition = this.recoveryAnchorId
       ? TARGET_BY_ID.get(this.recoveryAnchorId)
       : undefined;
@@ -5225,6 +6420,35 @@ export class OrbitHook3DScene implements SceneScreen {
             : "SPACE 또는 오른쪽 N₂ 버튼을 눌러 현재 속도를 줄이세요."
         }</span>
       `;
+    } else if (this.blueprintChoicesByTarget.size > 0) {
+      const choices = [...this.blueprintChoicesByTarget].map(
+        ([choiceTargetId, choice]) =>
+          `${choiceTargetId === BLUEPRINT_CAPSULE_IDS[0] ? "A" : "B"} ${choice.label} Mk${this.runProgression.upgradeRanks[choice.id] + 1}`,
+      );
+      this.hudStatus.innerHTML = `
+        <strong>청사진 선택 · ${choices.join(" / ")}</strong>
+        <span>보라색 캡슐 하나를 끝까지 당기면 선택하지 않은 캡슐은 사라집니다.</span>
+      `;
+    } else if (
+      this.bossStageEnabled &&
+      this.bossStageState.phase === "signal-ready"
+    ) {
+      this.hudStatus.innerHTML = `
+        <strong>군사위성 조기 호출 신호 준비</strong>
+        <span>자홍색 신호 캡슐을 당겨 지금 보스를 호출하거나 ${Math.max(0, this.bossStageState.autoSpawnAtSeconds - elapsed).toFixed(0)}초까지 준비하세요.</span>
+      `;
+    } else if (militarySatelliteLatched) {
+      const tensionQualified =
+        this.currentTension >
+        DEFAULT_MILITARY_SATELLITE_TUNING.minimumTension;
+      this.hudStatus.innerHTML = `
+        <strong>군사위성 ${militarySatellitePart?.label ?? "코어"} · 뜯기 ${(militarySatelliteProgress * 100).toFixed(0)}% · 장력 ${this.currentTension.toFixed(0)}</strong>
+        <span>${
+          tensionQualified
+            ? "장력 유지 중 · 부품이 뜯기면 갈고리가 자동 해제됩니다."
+            : `장력 ${DEFAULT_MILITARY_SATELLITE_TUNING.minimumTension} 초과가 필요합니다. 충돌 전에 더 강하게 휘세요.`
+        }</span>
+      `;
     } else if (warningRemainingS !== null) {
       this.hudStatus.innerHTML = `
         <strong>⚠ 지구 방위군 조준 · 발사 ${warningRemainingS.toFixed(1)}초</strong>
@@ -5263,6 +6487,7 @@ export class OrbitHook3DScene implements SceneScreen {
         <span>현재와 3초 접근 경로에 잡을 대상이 없어 구조 선택지를 찾고 있습니다.</span>
       `;
     } else if (
+      !this.bossStageEnabled &&
       this.resources >= this.collectionGoal &&
       this.simulation.elapsedSeconds < this.extractionUnlockSeconds
     ) {
@@ -5272,12 +6497,15 @@ export class OrbitHook3DScene implements SceneScreen {
       `;
     } else if (this.phase === "ready") {
       this.hudStatus.innerHTML = `
-        <strong>청록 먹이를 끝까지 당겨 자원 ${this.collectionGoal}개를 모으세요</strong>
-        <span>황색 작동 위성은 앵커일 뿐 먹을 수 없습니다. 충돌 전 E 또는 좌클릭 해제.</span>
+        <strong>${this.bossStageEnabled ? "일반 오브젝트로 조립 레벨을 올리세요" : `청록 먹이를 끝까지 당겨 자원 ${this.collectionGoal}개를 모으세요`}</strong>
+        <span>${this.bossStageEnabled ? "레벨업마다 청사진 캡슐 2개 중 하나를 선택하고, 군사위성 코어 5/5를 탈취하면 클리어입니다." : "대형 군사위성은 높은 장력으로 부품 5개를 뜯어 탈취할 수 있습니다."}</span>
       `;
     } else if (this.grappleState === "flying") {
+      const blueprint = targetId
+        ? this.blueprintChoicesByTarget.get(targetId)
+        : undefined;
       this.hudStatus.innerHTML = `
-        <strong>갈고리 비행 · ${target?.label ?? "대상"} · ${target?.interaction === "anchor" ? "금지 앵커" : "먹이"}</strong>
+        <strong>갈고리 비행 · ${blueprint?.label ?? target?.label ?? "대상"} · ${target?.interaction === "anchor" ? "금지 앵커" : target?.interaction === "blueprint" ? "청사진 선택" : target?.interaction === "boss-signal" ? "보스 호출" : "먹이"}</strong>
         <span>누르고 있으면 체결 후 세 축 방향으로 함께 가속합니다.</span>
       `;
     } else if (
@@ -5289,10 +6517,37 @@ export class OrbitHook3DScene implements SceneScreen {
         <strong>⚠ 금지 앵커 견인 · 충돌 ${eta == null ? "경로 불확실" : `${eta.toFixed(1)}초`} · 간격 ${Math.max(0, targetApproach?.surfaceGap ?? 0).toFixed(1)}</strong>
         <span>방향 전환에 이용한 뒤 충돌 전에 좌클릭을 놓거나 E로 긴급 절단하세요.</span>
       `;
+    } else if (
+      this.grappleState === "latched" &&
+      target?.interaction === "blueprint"
+    ) {
+      const blueprint = targetId
+        ? this.blueprintChoicesByTarget.get(targetId)
+        : undefined;
+      this.hudStatus.innerHTML = `
+        <strong>${blueprint?.label ?? "청사진"} 선택 중 · 장력 ${this.currentTension.toFixed(0)}</strong>
+        <span>끝까지 당겨 장착하면 반대편 청사진은 소멸합니다.</span>
+      `;
+    } else if (
+      this.grappleState === "latched" &&
+      target?.interaction === "boss-signal"
+    ) {
+      this.hudStatus.innerHTML = `
+        <strong>군사위성 호출 신호 회수 중</strong>
+        <span>끝까지 당기면 준비 시간을 건너뛰고 군사위성이 접근합니다.</span>
+      `;
     } else if (this.grappleState === "latched") {
       this.hudStatus.innerHTML = `
         <strong>${target?.label ?? "먹이"} 흡입 · 장력 ${this.currentTension.toFixed(0)}</strong>
         <span>계속 누르면 분쇄기 반경에서 운동량을 합쳐 흡수합니다.</span>
+      `;
+    } else if (
+      this.bossStageEnabled &&
+      this.bossStageState.phase === "preparation"
+    ) {
+      this.hudStatus.innerHTML = `
+        <strong>ASSEMBLY Lv.${this.runProgression.assemblyLevel} · 보스 자동 접근 ${Math.max(0, this.bossStageState.autoSpawnAtSeconds - elapsed).toFixed(0)}초</strong>
+        <span>Lv.3을 달성하면 군사위성을 조기에 호출할 수 있습니다.</span>
       `;
     } else {
       this.hudStatus.innerHTML = `
@@ -5579,6 +6834,8 @@ export class OrbitHook3DScene implements SceneScreen {
   private buildUi(): {
     telemetry: HTMLElement;
     hull: HTMLElement;
+    assembly: HTMLElement;
+    modules: HTMLElement;
     nitrogen: HTMLElement;
     nitrogenFill: HTMLElement;
     nitrogenValue: HTMLElement;
@@ -5589,7 +6846,11 @@ export class OrbitHook3DScene implements SceneScreen {
     telemetryToggleLabel: HTMLElement;
     status: HTMLElement;
     velocityIndicator: HTMLElement;
+    velocityIndicatorReadout: HTMLElement;
     driftIndicator: HTMLElement;
+    militarySatelliteBadge: HTMLElement;
+    militarySatelliteBadgeCount: HTMLElement;
+    militarySatelliteTearFill: HTMLElement;
     tension: HTMLElement;
     tutorial: HTMLElement;
     reticle: HTMLElement;
@@ -5658,6 +6919,17 @@ export class OrbitHook3DScene implements SceneScreen {
         aria-label="선체 내구도"
       ></div>
       <section
+        class="orbit-hook-assembly"
+        data-assembly
+        role="status"
+        aria-label="조립 진행도"
+      ></section>
+      <section
+        class="orbit-hook-modules"
+        data-modules
+        aria-label="군사 부품 모듈"
+      ></section>
+      <section
         class="orbit-hook-nitrogen"
         data-nitrogen-panel
         aria-label="질소 역분사 연료"
@@ -5685,11 +6957,12 @@ export class OrbitHook3DScene implements SceneScreen {
       <section class="orbit-hook-legend">
         <span><i class="orbit-hook-dot is-food"></i>청록 원 · 먹이 · 끝까지 감기</span>
         <span><i class="orbit-hook-dot is-anchor"></i>황색 마름모 · 금지 앵커</span>
+        <span><i class="orbit-hook-dot is-blueprint"></i>보라 캡슐 · 청사진 1개 선택</span>
         <span><i class="orbit-hook-dot is-near"></i>흐린 테두리 · 곧 사거리 진입</span>
       </section>
       <div class="orbit-hook-tutorial" data-tutorial>
-        <strong>청록 먹이를 당겨 분쇄기로 흡수하세요</strong>
-        <span>황색 위성은 방향 전환용 앵커 · 충돌 전에 놓기 · E 긴급 절단</span>
+        <strong>일반 오브젝트로 조립 레벨을 올리세요</strong>
+        <span>보라 청사진 2개 중 하나를 갈고리로 선택 · 군사위성 코어 5/5가 클리어</span>
       </div>
       <div class="orbit-hook-reticle" data-reticle aria-hidden="true">
         <i></i><span>3D LOCK</span>
@@ -5700,7 +6973,7 @@ export class OrbitHook3DScene implements SceneScreen {
         aria-label="실제 속도 방향"
       >
         <b>➤</b>
-        <small>속도</small>
+        <small data-velocity-readout>지구 기준 0.0</small>
       </div>
       <div
         class="orbit-hook-drift-indicator"
@@ -5712,9 +6985,21 @@ export class OrbitHook3DScene implements SceneScreen {
         <b>▲</b>
         <span>RESCUE SIGNAL</span>
       </div>
+      <div
+        class="orbit-hook-military-satellite-badge"
+        data-military-satellite-badge
+        role="status"
+        aria-live="polite"
+        hidden
+      >
+        <i>▲</i>
+        <span>군사위성</span>
+        <b data-military-satellite-count>0/5</b>
+        <em><u data-military-satellite-tear-fill></u></em>
+      </div>
       <section class="orbit-hook-status" data-status>
-        <strong>자원 목표를 채우고 궤도에서 생존하세요</strong>
-        <span>먹이는 끝까지 견인, 금지 앵커는 충돌 전에 해제합니다.</span>
+        <strong>조립 레벨을 높이고 군사위성을 호출하세요</strong>
+        <span>먹이는 끝까지 견인, 청사진은 둘 중 하나만 선택합니다.</span>
         <div class="orbit-hook-tension"><i data-tension></i></div>
       </section>
       <div
@@ -5761,6 +7046,8 @@ export class OrbitHook3DScene implements SceneScreen {
 
     const telemetry = layer.querySelector<HTMLElement>("[data-telemetry]");
     const hull = layer.querySelector<HTMLElement>("[data-hull]");
+    const assembly = layer.querySelector<HTMLElement>("[data-assembly]");
+    const modules = layer.querySelector<HTMLElement>("[data-modules]");
     const nitrogen =
       layer.querySelector<HTMLElement>("[data-nitrogen-panel]");
     const nitrogenFill =
@@ -5780,8 +7067,22 @@ export class OrbitHook3DScene implements SceneScreen {
     const status = layer.querySelector<HTMLElement>("[data-status]");
     const velocityIndicator =
       layer.querySelector<HTMLElement>("[data-velocity-indicator]");
+    const velocityIndicatorReadout =
+      layer.querySelector<HTMLElement>("[data-velocity-readout]");
     const driftIndicator =
       layer.querySelector<HTMLElement>("[data-drift-indicator]");
+    const militarySatelliteBadge =
+      layer.querySelector<HTMLElement>(
+        "[data-military-satellite-badge]",
+      );
+    const militarySatelliteBadgeCount =
+      layer.querySelector<HTMLElement>(
+        "[data-military-satellite-count]",
+      );
+    const militarySatelliteTearFill =
+      layer.querySelector<HTMLElement>(
+        "[data-military-satellite-tear-fill]",
+      );
     const tension = layer.querySelector<HTMLElement>("[data-tension]");
     const tutorial = layer.querySelector<HTMLElement>("[data-tutorial]");
     const reticle = layer.querySelector<HTMLElement>("[data-reticle]");
@@ -5821,6 +7122,8 @@ export class OrbitHook3DScene implements SceneScreen {
     if (
       !telemetry ||
       !hull ||
+      !assembly ||
+      !modules ||
       !nitrogen ||
       !nitrogenFill ||
       !nitrogenValue ||
@@ -5831,7 +7134,11 @@ export class OrbitHook3DScene implements SceneScreen {
       !telemetryToggleLabel ||
       !status ||
       !velocityIndicator ||
+      !velocityIndicatorReadout ||
       !driftIndicator ||
+      !militarySatelliteBadge ||
+      !militarySatelliteBadgeCount ||
+      !militarySatelliteTearFill ||
       !tension ||
       !tutorial ||
       !reticle ||
@@ -5878,6 +7185,25 @@ export class OrbitHook3DScene implements SceneScreen {
     const primaryAction = (): void => {
       if (this.paused) {
         this.togglePause();
+      } else if (
+        this.phase === "complete" &&
+        this.bossStageEnabled
+      ) {
+        void this.services.navigate("result", {
+          outcome: "success",
+          score: this.score,
+          massScore: this.resources,
+          attachedCount:
+            this.collectionCount +
+            this.militarySatelliteState.removedParts,
+          elapsedS: this.simulation.elapsedSeconds,
+          orbitRun: this.runProgression,
+          militaryParts: this.militarySatelliteState.removedParts,
+          resourceBonus: Math.min(
+            this.collectionGoal,
+            this.resources,
+          ),
+        });
       } else {
         this.reset();
       }
@@ -5977,6 +7303,8 @@ export class OrbitHook3DScene implements SceneScreen {
     return {
       telemetry,
       hull,
+      assembly,
+      modules,
       nitrogen,
       nitrogenFill,
       nitrogenValue,
@@ -5987,7 +7315,11 @@ export class OrbitHook3DScene implements SceneScreen {
       telemetryToggleLabel,
       status,
       velocityIndicator,
+      velocityIndicatorReadout,
       driftIndicator,
+      militarySatelliteBadge,
+      militarySatelliteBadgeCount,
+      militarySatelliteTearFill,
       tension,
       tutorial,
       reticle,
