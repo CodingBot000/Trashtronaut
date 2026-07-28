@@ -1,0 +1,176 @@
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_ORBIT_HOOK_CONFIG,
+  advanceOrbitGuardrail,
+  calculateOrbitSafety,
+  createOrbitGuardrailState,
+  magnitudeVector3,
+  type OrbitSafetySnapshot,
+  type Vector3,
+} from "../../src/gameplay/orbitHook3d";
+import { ORBIT_HOOK_3D_TUNING } from "../../src/gameplay/orbitHook3d/OrbitHookTuning";
+
+const safety = (
+  position: Vector3,
+  velocity: Vector3,
+  previousRisk: number | null = null,
+): OrbitSafetySnapshot =>
+  calculateOrbitSafety({
+    position,
+    velocity,
+    gravityMu: DEFAULT_ORBIT_HOOK_CONFIG.gravityMu,
+    earthCollisionRadius: 101.75,
+    activityRadius: ORBIT_HOOK_3D_TUNING.orbit.activityRadius,
+    innerDangerRadius:
+      ORBIT_HOOK_3D_TUNING.orbit.innerDangerRadius,
+    outerDangerRadius:
+      ORBIT_HOOK_3D_TUNING.orbit.outerDangerRadius,
+    tuning: ORBIT_HOOK_3D_TUNING.nitrogenRecovery,
+    previousRisk,
+  });
+
+describe("orbit guardrail", () => {
+  it("does not alter a safe circular orbit", () => {
+    const position = { x: 145, y: 0, z: 0 };
+    const velocity = {
+      x: 0,
+      y: 0,
+      z: DEFAULT_ORBIT_HOOK_CONFIG.gravityMu ** 0.5 / 145 ** 0.5,
+    };
+    const result = advanceOrbitGuardrail(
+      createOrbitGuardrailState(),
+      {
+        deltaSeconds: 1 / 60,
+        elapsedSeconds: 1,
+        position,
+        velocity,
+        safety: safety(position, velocity),
+        gravityMu: DEFAULT_ORBIT_HOOK_CONFIG.gravityMu,
+        earthCollisionRadius: 101.75,
+      },
+    );
+
+    expect(result.state.phase).toBe("free");
+    expect(result.correctedVelocity).toEqual(velocity);
+    expect(magnitudeVector3(result.state.correctionAcceleration)).toBe(0);
+  });
+
+  it("uses weak assist acceleration for a forecast outer risk", () => {
+    const position = { x: 145, y: 0, z: 0 };
+    const velocity = { x: 4, y: 0, z: 12 };
+    const result = advanceOrbitGuardrail(
+      createOrbitGuardrailState(),
+      {
+        deltaSeconds: 0.1,
+        elapsedSeconds: 2,
+        position,
+        velocity,
+        safety: safety(position, velocity),
+        gravityMu: DEFAULT_ORBIT_HOOK_CONFIG.gravityMu,
+        earthCollisionRadius: 101.75,
+      },
+    );
+
+    expect(result.state.phase).toBe("assist");
+    expect(
+      magnitudeVector3(result.state.correctionAcceleration),
+    ).toBeLessThanOrEqual(3 + 1e-9);
+    expect(result.correctedVelocity.x).toBeLessThan(velocity.x);
+  });
+
+  it("honors release grace in the nominal zone", () => {
+    const position = { x: 145, y: 0, z: 0 };
+    const velocity = { x: 4, y: 0, z: 12 };
+    const result = advanceOrbitGuardrail(
+      createOrbitGuardrailState(),
+      {
+        deltaSeconds: 0.1,
+        elapsedSeconds: 2,
+        position,
+        velocity,
+        safety: safety(position, velocity),
+        gravityMu: DEFAULT_ORBIT_HOOK_CONFIG.gravityMu,
+        earthCollisionRadius: 101.75,
+        releaseGraceTriggered: true,
+      },
+    );
+
+    expect(result.state.phase).toBe("free");
+    expect(result.state.releaseGraceRemainingSeconds).toBeCloseTo(0.35);
+    expect(result.correctedVelocity).toEqual(velocity);
+  });
+
+  it("guards an exposed outer radius without reversing tangential motion", () => {
+    const position = { x: 244, y: 0, z: 0 };
+    const velocity = { x: 8, y: 0, z: 8 };
+    const result = advanceOrbitGuardrail(
+      createOrbitGuardrailState(),
+      {
+        deltaSeconds: 0.1,
+        elapsedSeconds: 2,
+        position,
+        velocity,
+        safety: safety(position, velocity),
+        gravityMu: DEFAULT_ORBIT_HOOK_CONFIG.gravityMu,
+        earthCollisionRadius: 101.75,
+      },
+    );
+
+    expect(result.state.phase).toBe("guard");
+    expect(result.correctedVelocity.x).toBeLessThan(velocity.x);
+    expect(result.correctedVelocity.z).toBeGreaterThan(0);
+    expect(
+      magnitudeVector3(result.state.correctionAcceleration),
+    ).toBeLessThanOrEqual(10 + 1e-9);
+  });
+
+  it("rescues an imminent collision onto the inner activity radius", () => {
+    const position = { x: 102, y: 0, z: 0 };
+    const velocity = { x: -4, y: 0, z: 2 };
+    const result = advanceOrbitGuardrail(
+      createOrbitGuardrailState(),
+      {
+        deltaSeconds: 0.1,
+        elapsedSeconds: 7,
+        position,
+        velocity,
+        safety: safety(position, velocity),
+        gravityMu: DEFAULT_ORBIT_HOOK_CONFIG.gravityMu,
+        earthCollisionRadius: 101.75,
+      },
+    );
+
+    expect(result.state.phase).toBe("rescue");
+    expect(result.state.rescueCount).toBe(1);
+    expect(result.rescue?.targetRadius).toBe(125);
+    expect(magnitudeVector3(result.rescue!.position)).toBeCloseTo(125, 9);
+    expect(magnitudeVector3(result.rescue!.velocity)).toBeCloseTo(
+      Math.sqrt(DEFAULT_ORBIT_HOOK_CONFIG.gravityMu / 125),
+      9,
+    );
+  });
+
+  it("rescues an outer exposure after the guard timer expires", () => {
+    const position = { x: 244, y: 0, z: 0 };
+    const velocity = { x: 8, y: 0, z: 8 };
+    const state = {
+      ...createOrbitGuardrailState(),
+      phase: "guard" as const,
+      phaseElapsedSeconds: 4.45,
+    };
+    const result = advanceOrbitGuardrail(state, {
+      deltaSeconds: 0.1,
+      elapsedSeconds: 9,
+      position,
+      velocity,
+      safety: safety(position, velocity),
+      gravityMu: DEFAULT_ORBIT_HOOK_CONFIG.gravityMu,
+      earthCollisionRadius: 101.75,
+    });
+
+    expect(result.state.phase).toBe("rescue");
+    expect(result.rescue?.targetRadius).toBe(185);
+    expect(magnitudeVector3(result.rescue!.position)).toBeCloseTo(185, 9);
+    expect(result.rescue!.velocity.z).toBeGreaterThan(0);
+  });
+});

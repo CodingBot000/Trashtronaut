@@ -28,6 +28,54 @@ const bodyB: OrbitBody3D = {
 };
 
 describe("3D two-body hook", () => {
+  it("scales hook acceleration for boundary guard tension limiting", () => {
+    const config = createOrbitHookPhysicsConfig({
+      earthRadius: 100,
+      orbitRadius: 145,
+      orbitPeriodSeconds: 60,
+      maxStepSeconds: 1 / 240,
+    });
+    const hooked = attachHook(
+      createOrbitSimulation([bodyA, bodyB]),
+      {
+        bodyAId: bodyA.id,
+        bodyBId: bodyB.id,
+        length: 20,
+        minLength: 5,
+        reelSpeed: 0,
+        stiffness: 20,
+        damping: 2,
+      },
+    );
+    const withoutHook = stepOrbitSimulation(
+      hooked,
+      0.01,
+      { hookForceMultiplier: 0 },
+      config,
+    );
+    const half = stepOrbitSimulation(
+      hooked,
+      0.01,
+      { hookForceMultiplier: 0.5 },
+      config,
+    );
+    const full = stepOrbitSimulation(
+      hooked,
+      0.01,
+      { hookForceMultiplier: 1 },
+      config,
+    );
+    const velocity = (state: typeof hooked) =>
+      state.bodies.find((body) => body.id === bodyA.id)!.velocity;
+    const halfDelta = magnitudeVector3(
+      subtractVector3(velocity(half), velocity(withoutHook)),
+    );
+    const fullDelta = magnitudeVector3(
+      subtractVector3(velocity(full), velocity(withoutHook)),
+    );
+    expect(halfDelta / fullDelta).toBeCloseTo(0.5, 2);
+  });
+
   it("applies exactly equal and opposite damped-spring forces", () => {
     const hook: HookConstraint = {
       bodyAId: bodyA.id,

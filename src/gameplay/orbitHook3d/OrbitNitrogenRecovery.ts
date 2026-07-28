@@ -109,6 +109,7 @@ export interface NitrogenBurnEligibility {
 export interface AdvanceNitrogenInput {
   readonly deltaSeconds: number;
   readonly inputHeld: boolean;
+  readonly autoRechargeEnabled?: boolean;
   readonly eligibility: NitrogenBurnEligibility;
   readonly tuning: NitrogenRecoveryTuning;
 }
@@ -544,7 +545,10 @@ export const advanceNitrogenState = (
     const rechargedFuel = Math.min(
       state.maxFuel,
       state.fuel +
-        state.maxFuel * rechargeFractionPerSecond * deltaSeconds,
+        state.maxFuel *
+          rechargeFractionPerSecond *
+          deltaSeconds *
+          (input.autoRechargeEnabled === false ? 0 : 1),
     );
     const recoveredFromEmpty =
       state.fuel <= RISK_EPSILON && rechargedFuel > RISK_EPSILON;

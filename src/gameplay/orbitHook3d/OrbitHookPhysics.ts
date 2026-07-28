@@ -90,6 +90,8 @@ export interface OrbitSimulationState {
 
 export interface OrbitStepControls {
   readonly reelIn?: boolean;
+  /** Scales all hook forces without changing rope length or reel speed. */
+  readonly hookForceMultiplier?: number;
   readonly velocityOpposingAcceleration?: VelocityOpposingAcceleration;
 }
 
@@ -442,6 +444,7 @@ const accelerationsFor = (
   bodies: readonly OrbitBody3D[],
   hook: HookConstraint | null,
   config: OrbitHookPhysicsConfig,
+  hookForceMultiplier = 1,
 ): Vector3[] => {
   const accelerations = bodies.map((body) =>
     centralGravityAcceleration(body.position, config),
@@ -472,11 +475,17 @@ const accelerationsFor = (
   const hookForces = computeHookForcePair(bodyA, bodyB, hook);
   accelerations[indexA] = addVector3(
     accelerationA,
-    scaleVector3(hookForces.forceOnA, 1 / bodyA.mass),
+    scaleVector3(
+      hookForces.forceOnA,
+      hookForceMultiplier / bodyA.mass,
+    ),
   );
   accelerations[indexB] = addVector3(
     accelerationB,
-    scaleVector3(hookForces.forceOnB, 1 / bodyB.mass),
+    scaleVector3(
+      hookForces.forceOnB,
+      hookForceMultiplier / bodyB.mass,
+    ),
   );
   return accelerations;
 };
@@ -522,6 +531,10 @@ const integrateSubstep = (
   config: OrbitHookPhysicsConfig,
 ): OrbitSimulationState => {
   const hookAtStart = state.hook;
+  const hookForceMultiplier = requireNonNegativeFinite(
+    controls.hookForceMultiplier ?? 1,
+    "hookForceMultiplier",
+  );
   let hookAtEnd = hookAtStart;
   let hookForForces = hookAtStart;
 
@@ -544,6 +557,7 @@ const integrateSubstep = (
     state.bodies,
     hookForForces,
     config,
+    hookForceMultiplier,
   );
   const bodiesAtNextPosition = state.bodies.map((body, index) => {
     const acceleration = accelerationNow[index];
@@ -574,6 +588,7 @@ const integrateSubstep = (
     bodiesAtNextPosition,
     hookForForces,
     config,
+    hookForceMultiplier,
   );
   const bodiesAtNextState = bodiesAtNextPosition.map((body, index) => {
     const acceleration = accelerationNext[index];

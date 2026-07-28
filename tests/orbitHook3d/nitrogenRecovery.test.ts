@@ -417,6 +417,21 @@ describe("limited nitrogen retro-burn", () => {
     expect(heldThroughCooldown.state.fuel).toBeCloseTo(25, 10);
   });
 
+  it("pauses automatic recharge while electronic warfare is active", () => {
+    const result = advanceNitrogenState(
+      createNitrogenState(RECOVERY, 50),
+      {
+        deltaSeconds: 2,
+        inputHeld: false,
+        autoRechargeEnabled: false,
+        eligibility: allowedEligibility,
+        tuning: RECOVERY,
+      },
+    );
+    expect(result.state.fuel).toBe(50);
+    expect(result.state.phase).toBe("idle");
+  });
+
   it("recovers the measured general-food departure within the easy budget", () => {
     const result = simulateRecovery(157.329, 14.966);
 

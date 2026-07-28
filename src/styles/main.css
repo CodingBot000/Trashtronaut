@@ -1170,6 +1170,47 @@ button {
     0 0 34px rgba(255, 87, 52, 0.3);
 }
 
+.orbit-hook-missile-alert.is-debris {
+  border-color: rgba(255, 157, 66, 0.9);
+  background:
+    linear-gradient(135deg, rgba(83, 39, 4, 0.94), rgba(12, 9, 18, 0.9));
+  box-shadow:
+    0 0 0 1px rgba(255, 179, 71, 0.18),
+    0 0 30px rgba(255, 106, 42, 0.28);
+  color: #ffe5bd;
+}
+
+.orbit-hook-missile-alert.is-debris small {
+  color: #ffc16f;
+}
+
+.orbit-hook-missile-alert.is-debris strong {
+  color: #fff3dd;
+}
+
+.orbit-hook-missile-alert.is-tether {
+  border-color: rgba(255, 84, 112, 0.94);
+  background:
+    linear-gradient(135deg, rgba(91, 8, 34, 0.95), rgba(14, 7, 22, 0.92));
+  box-shadow:
+    0 0 0 1px rgba(255, 84, 112, 0.2),
+    0 0 34px rgba(255, 23, 79, 0.3);
+}
+
+.orbit-hook-missile-alert.is-ew {
+  border-color: rgba(174, 112, 255, 0.94);
+  background:
+    linear-gradient(135deg, rgba(50, 17, 89, 0.95), rgba(9, 7, 23, 0.92));
+  box-shadow:
+    0 0 0 1px rgba(174, 112, 255, 0.2),
+    0 0 34px rgba(125, 53, 255, 0.3);
+  color: #eee3ff;
+}
+
+.orbit-hook-missile-alert.is-ew small {
+  color: #c89dff;
+}
+
 @keyframes orbit-missile-alert-pulse {
   from {
     opacity: 0.88;

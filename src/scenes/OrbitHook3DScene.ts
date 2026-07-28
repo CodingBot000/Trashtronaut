@@ -39,6 +39,9 @@ import {
   addVector3,
   accelerateOrbitBodyTowardTarget,
   activateOrbitStageBossEarly,
+  advanceOrbitDebrisState,
+  advanceOrbitElectronicWarfare,
+  advanceOrbitGuardrail,
   advanceMilitarySatelliteState,
   advanceOrbitAssembly,
   advanceOrbitStageBoss,
@@ -46,6 +49,8 @@ import {
   advanceDangerExposure,
   advanceNitrogenState,
   advanceOrbitMissileState,
+  advanceOrbitSafetyTelemetry,
+  advanceOrbitTetherDisruption,
   applyDurabilityDamage,
   attachHook,
   calculateOrbitSafety,
@@ -59,13 +64,21 @@ import {
   createDriftSoftlockState,
   createMilitarySatelliteState,
   createOrbitRunProgressionState,
+  createOrbitDebrisState,
+  createOrbitElectronicWarfareState,
+  createOrbitGuardrailState,
   createOrbitStageBossState,
   createOrbitPlayerFacingState,
   createOrbitMissileState,
+  createOrbitSafetyTelemetryState,
+  createOrbitTetherDisruptionState,
   createOrbitHookPhysicsConfig,
   DEFAULT_MILITARY_SATELLITE_TUNING,
+  DEFAULT_ORBIT_DEBRIS_TUNING,
+  DEFAULT_ORBIT_ELECTRONIC_WARFARE_TUNING,
   DEFAULT_DRIFT_SOFTLOCK_TUNING,
   DEFAULT_ORBIT_MISSILE_TUNING,
+  DEFAULT_ORBIT_TETHER_DISRUPTION_TUNING,
   createOrbitSimulation,
   createNitrogenState,
   crossVector3,
@@ -96,7 +109,10 @@ import {
   applyOrbitBlueprintChoice,
   bankOrbitNextStageAssemblyBonus,
   orbitAssemblyRequirement,
+  orbitDebrisVariantForSequence,
   orbitRunUpgradeModifiers,
+  orbitThreatCost,
+  resolveOrbitThreatDirector,
   type NitrogenBurnEligibility,
   type NitrogenState,
   type NitrogenStopReason,
@@ -110,14 +126,26 @@ import {
   type OrbitBlueprintUpgradeDefinition,
   type OrbitBody3D,
   type OrbitMaterialAffinityId,
+  type OrbitDebrisEvent,
+  type OrbitDebrisKind,
+  type OrbitDebrisState,
+  type OrbitDebrisTuning,
+  type OrbitGuardrailState,
+  type OrbitElectronicWarfareEvent,
+  type OrbitElectronicWarfareState,
   type OrbitMissileEvent,
   type OrbitMissileState,
   type OrbitMissileTuning,
   type OrbitPlayerFacingState,
+  type OrbitSafetyTelemetryState,
   type OrbitSafetySnapshot,
   type OrbitSimulationState,
   type OrbitRunProgressionState,
   type OrbitStageBossState,
+  type OrbitTetherDisruptionEvent,
+  type OrbitTetherDisruptionState,
+  type OrbitThreatDirectorSnapshot,
+  type OrbitThreatKind,
   type TargetReachability,
   type Vector3 as PhysicsVector3,
 } from "../gameplay/orbitHook3d";
@@ -302,6 +330,53 @@ const resolveAssemblyTestMode = (): AssemblyTestMode => {
     : "none";
 };
 
+type OrbitGuardrailTestMode = "none" | "inner" | "outer";
+
+const resolveOrbitGuardrailTestMode = (): OrbitGuardrailTestMode => {
+  const requested = new URLSearchParams(window.location.search).get(
+    "guardTest",
+  );
+  return requested === "inner" || requested === "outer"
+    ? requested
+    : "none";
+};
+
+const resolveOrbitDebrisTuning = (): OrbitDebrisTuning => {
+  const raw = new URLSearchParams(window.location.search).get(
+    "debrisAt",
+  );
+  if (raw === null || raw.trim() === "") {
+    return DEFAULT_ORBIT_DEBRIS_TUNING;
+  }
+  const firstWarningSeconds = Number(raw);
+  return Number.isFinite(firstWarningSeconds) &&
+    firstWarningSeconds >= 0
+    ? {
+        ...DEFAULT_ORBIT_DEBRIS_TUNING,
+        firstWarningSeconds,
+      }
+    : DEFAULT_ORBIT_DEBRIS_TUNING;
+};
+
+const resolveThreatTestSeconds = (
+  key: "tetherAt" | "ewAt",
+  fallback: number,
+): number => {
+  const raw = new URLSearchParams(window.location.search).get(key);
+  if (raw === null || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+};
+
+const resolveDebrisTestVariant = (): OrbitDebrisKind | null => {
+  const raw = new URLSearchParams(window.location.search).get(
+    "debrisVariant",
+  );
+  return raw === "light" || raw === "panel" || raw === "cluster"
+    ? raw
+    : null;
+};
+
 type RunPhase =
   | "ready"
   | "running"
@@ -432,7 +507,7 @@ interface CollectionSnapshot {
 
 interface ImpactSnapshot {
   readonly atS: number;
-  readonly source: "anchor" | "missile";
+  readonly source: "anchor" | "missile" | "debris";
   readonly sourceId: string;
   readonly approachSpeed: number;
   readonly hullAfter: number;
@@ -469,6 +544,8 @@ const EXTRACTION_UNLOCK_SECONDS: Readonly<
   long: 180,
 });
 const MISSILE_WARNING_SUPPRESS_SECONDS = 1.5;
+const ORBIT_RESCUE_SCORE_PENALTY = 250;
+const ORBIT_RESCUE_PROTECTION_SECONDS = 1.2;
 const MISSILE_INTERCEPT_RANGE_GU = 18;
 const MISSILE_INTERCEPT_COOLDOWN_SECONDS = 20;
 const MISSILE_TRAIL_SAMPLE_COUNT = 18;
@@ -720,6 +797,12 @@ export class OrbitHook3DScene implements SceneScreen {
   private missileTrail: Vector3[] = [];
   private readonly missileDetonation: Mesh;
   private readonly missileDetonationMaterial: StandardMaterial;
+  private readonly debrisVisual: TransformNode;
+  private debrisWarningLine: LinesMesh;
+  private readonly debrisWarningMarker: Mesh;
+  private readonly tetherDisruptionPulse: Mesh;
+  private readonly ewZoneVisual: Mesh;
+  private readonly ewZoneMaterial: StandardMaterial;
   private readonly hudTelemetry: HTMLElement;
   private readonly hudHull: HTMLElement;
   private readonly hudAssembly: HTMLElement;
@@ -764,6 +847,24 @@ export class OrbitHook3DScene implements SceneScreen {
   private readonly driftSoftlockTestMode =
     resolveDriftSoftlockTestMode();
   private readonly assemblyTestMode = resolveAssemblyTestMode();
+  private readonly orbitGuardrailTestMode =
+    resolveOrbitGuardrailTestMode();
+  private readonly debrisTuning = resolveOrbitDebrisTuning();
+  private readonly debrisTestVariant = resolveDebrisTestVariant();
+  private readonly tetherDisruptionTuning = {
+    ...DEFAULT_ORBIT_TETHER_DISRUPTION_TUNING,
+    firstPulseSeconds: resolveThreatTestSeconds(
+      "tetherAt",
+      DEFAULT_ORBIT_TETHER_DISRUPTION_TUNING.firstPulseSeconds,
+    ),
+  };
+  private readonly electronicWarfareTuning = {
+    ...DEFAULT_ORBIT_ELECTRONIC_WARFARE_TUNING,
+    firstWarningSeconds: resolveThreatTestSeconds(
+      "ewAt",
+      DEFAULT_ORBIT_ELECTRONIC_WARFARE_TUNING.firstWarningSeconds,
+    ),
+  };
   private runProgression: OrbitRunProgressionState =
     createOrbitRunProgressionState();
   private bossStageState: OrbitStageBossState =
@@ -830,6 +931,22 @@ export class OrbitHook3DScene implements SceneScreen {
   private impactInvulnerabilityS = 0;
   private missileWarningSuppressS = 0;
   private missileState: OrbitMissileState = createOrbitMissileState();
+  private debrisState: OrbitDebrisState = createOrbitDebrisState(
+    this.debrisTuning,
+  );
+  private tetherDisruptionState: OrbitTetherDisruptionState =
+    createOrbitTetherDisruptionState(this.tetherDisruptionTuning);
+  private electronicWarfareState: OrbitElectronicWarfareState =
+    createOrbitElectronicWarfareState(
+      this.electronicWarfareTuning,
+    );
+  private safetyTelemetry: OrbitSafetyTelemetryState =
+    createOrbitSafetyTelemetryState();
+  private recentThreatHitTimes: number[] = [];
+  private recentThreatEvadeTimes: number[] = [];
+  private pendingTelemetryReleaseTargetId: string | null = null;
+  private pendingNitrogenConsumed = 0;
+  private pendingRescueHullLost = 0;
   private missileInterceptorCooldownS = 0;
   private militarySatelliteState: MilitarySatelliteState =
     createMilitarySatelliteState();
@@ -879,6 +996,9 @@ export class OrbitHook3DScene implements SceneScreen {
     | "unbound" = "safe";
   private orbitSafety!: OrbitSafetySnapshot;
   private previousOrbitRisk: number | null = null;
+  private orbitGuardrailState: OrbitGuardrailState =
+    createOrbitGuardrailState();
+  private guardrailReleaseGraceTriggered = false;
   private nitrogenState: NitrogenState =
     createNitrogenState(NITROGEN_RECOVERY);
   private nitrogenKeyboardHeld = false;
@@ -970,6 +1090,7 @@ export class OrbitHook3DScene implements SceneScreen {
     this.updateMoonScenery();
 
     this.simulation = this.createInitialSimulation();
+    this.applyOrbitGuardrailTestScenario();
     this.playerFacing = createOrbitPlayerFacingState(
       this.playerBody().velocity,
     );
@@ -1316,6 +1437,78 @@ export class OrbitHook3DScene implements SceneScreen {
     this.missileDetonation.material = this.missileDetonationMaterial;
     this.missileDetonation.isPickable = false;
     this.missileDetonation.setEnabled(false);
+
+    this.debrisVisual = this.createDebrisVisual();
+    this.debrisVisual.setEnabled(false);
+    this.debrisWarningLine = MeshBuilder.CreateDashedLines(
+      "orbit-3d-debris-warning-line",
+      {
+        points: [initialPosition.clone(), initialPosition.clone()],
+        dashSize: 4,
+        gapSize: 2,
+        dashNb: 28,
+        updatable: true,
+      },
+      this.scene,
+    );
+    this.debrisWarningLine.color = color("#ff9d42");
+    this.debrisWarningLine.alpha = 0.9;
+    this.debrisWarningLine.isPickable = false;
+    this.debrisWarningLine.setEnabled(false);
+    this.debrisWarningMarker = MeshBuilder.CreateTorus(
+      "orbit-3d-debris-warning-marker",
+      { diameter: 11, thickness: 0.42, tessellation: 36 },
+      this.scene,
+    );
+    this.debrisWarningMarker.billboardMode = Mesh.BILLBOARDMODE_ALL;
+    this.debrisWarningMarker.material = this.createMaterial(
+      "orbit-3d-debris-warning-marker-material",
+      "#ffb347",
+      "#ff6a2a",
+      0.94,
+    );
+    this.debrisWarningMarker.isPickable = false;
+    this.debrisWarningMarker.setEnabled(false);
+
+    this.tetherDisruptionPulse = MeshBuilder.CreateSphere(
+      "orbit-3d-tether-disruption-pulse",
+      { diameter: 2.6, segments: 12 },
+      this.scene,
+    );
+    const tetherPulseMaterial = this.createMaterial(
+      "orbit-3d-tether-disruption-pulse-material",
+      "#ff5470",
+      "#ff174f",
+      0.96,
+    );
+    tetherPulseMaterial.wireframe = true;
+    tetherPulseMaterial.disableDepthWrite = true;
+    this.tetherDisruptionPulse.material = tetherPulseMaterial;
+    this.tetherDisruptionPulse.renderingGroupId = 2;
+    this.tetherDisruptionPulse.isPickable = false;
+    this.tetherDisruptionPulse.setEnabled(false);
+
+    this.ewZoneVisual = MeshBuilder.CreateSphere(
+      "orbit-3d-electronic-warfare-zone",
+      {
+        diameter: this.electronicWarfareTuning.zoneRadius * 2,
+        segments: 10,
+      },
+      this.scene,
+    );
+    this.ewZoneMaterial = this.createMaterial(
+      "orbit-3d-electronic-warfare-zone-material",
+      "#a86dff",
+      "#7d35ff",
+      0.1,
+    );
+    this.ewZoneMaterial.wireframe = true;
+    this.ewZoneMaterial.backFaceCulling = false;
+    this.ewZoneMaterial.disableDepthWrite = true;
+    this.ewZoneVisual.material = this.ewZoneMaterial;
+    this.ewZoneVisual.renderingGroupId = 1;
+    this.ewZoneVisual.isPickable = false;
+    this.ewZoneVisual.setEnabled(false);
 
     const ui = this.buildUi();
     this.hudTelemetry = ui.telemetry;
@@ -1709,13 +1902,20 @@ export class OrbitHook3DScene implements SceneScreen {
     safety: OrbitSafetySnapshot,
   ): number {
     const previousPhase = this.nitrogenState.phase;
+    const fuelBefore = this.nitrogenState.fuel;
     const result = advanceNitrogenState(this.nitrogenState, {
       deltaSeconds,
       inputHeld: this.nitrogenInputHeld(),
+      autoRechargeEnabled:
+        !this.electronicWarfareState.inside,
       eligibility: this.nitrogenEligibility(safety),
       tuning: this.effectiveNitrogenTuning(),
     });
     this.nitrogenState = result.state;
+    this.pendingNitrogenConsumed += Math.max(
+      0,
+      fuelBefore - this.nitrogenState.fuel,
+    );
 
     if (result.started) {
       this.pointerHeld = false;
@@ -1766,6 +1966,8 @@ export class OrbitHook3DScene implements SceneScreen {
     deltaSeconds: number,
     nitrogenBurnSeconds: number,
   ): void {
+    const hookForceMultiplier =
+      this.boundaryHookForceMultiplier();
     const grappleTargetId = this.simulation.hook?.bodyBId ?? null;
     const grappleTargetDefinition =
       grappleTargetId === null
@@ -1793,6 +1995,7 @@ export class OrbitHook3DScene implements SceneScreen {
         this.simulation,
         burnSeconds,
         {
+          hookForceMultiplier,
           velocityOpposingAcceleration: {
             bodyId: PLAYER_ID,
             accelerationMagnitude: NITROGEN_RECOVERY.acceleration,
@@ -1810,10 +2013,32 @@ export class OrbitHook3DScene implements SceneScreen {
         {
           reelIn:
             this.pointerHeld && this.grappleState === "latched",
+          hookForceMultiplier,
         },
         PHYSICS,
       );
     }
+  }
+
+  private boundaryHookForceMultiplier(): number {
+    if (
+      this.orbitGuardrailState.phase !== "guard" ||
+      this.simulation.hook === null
+    ) {
+      return 1;
+    }
+    const force = this.hookForces()?.forceOnA;
+    if (force === undefined) return 1;
+    const radial = normalizeVector3(this.playerBody().position);
+    const radialForce = dotVector3(force, radial);
+    const worseningInner =
+      this.orbitSafety.forecast === "inner-risk" &&
+      radialForce < 0;
+    const worseningOuter =
+      (this.orbitSafety.forecast === "outer-risk" ||
+        this.orbitSafety.forecast === "unbound") &&
+      radialForce > 0;
+    return worseningInner || worseningOuter ? 0.5 : 1;
   }
 
   update(deltaS: number): void {
@@ -1851,12 +2076,17 @@ export class OrbitHook3DScene implements SceneScreen {
           0,
           this.militarySatelliteBadgePulseS - stepS,
         );
+        this.updateThreatHistory();
         this.updateHookFlight(stepS);
         const hookForces = this.hookForces();
         if (this.grappleState === "latched" && hookForces) {
-          this.currentTension = hookForces.tension;
+          const effectiveTension =
+            hookForces.tension *
+            this.boundaryHookForceMultiplier();
+          this.currentTension = effectiveTension;
           this.tetherDurationS += stepS;
-          this.accumulatedHookImpulse += hookForces.tension * stepS;
+          this.accumulatedHookImpulse +=
+            effectiveTension * stepS;
         } else {
           this.currentTension = 0;
         }
@@ -1866,6 +2096,8 @@ export class OrbitHook3DScene implements SceneScreen {
         ) {
           this.advanceMilitarySatellite(stepS, hookForces);
         }
+        this.updateTetherDisruption(stepS);
+        this.updateElectronicWarfare(stepS);
         const safetyBeforeStep =
           this.calculateCurrentOrbitSafety(this.previousOrbitRisk);
         const nitrogenBurnSeconds = this.advanceNitrogen(
@@ -1875,6 +2107,11 @@ export class OrbitHook3DScene implements SceneScreen {
         const playerBeforeStep = this.playerBody();
         this.stepSimulation(stepS, nitrogenBurnSeconds);
         this.updateEarthDefense(
+          stepS,
+          playerBeforeStep,
+          this.playerBody(),
+        );
+        this.updateDebrisThreat(
           stepS,
           playerBeforeStep,
           this.playerBody(),
@@ -1889,6 +2126,10 @@ export class OrbitHook3DScene implements SceneScreen {
         }
         if (this.phase === "running") {
           this.resolveTargetContacts();
+        }
+        if (this.phase === "running") {
+          this.updateOrbitGuardrail(stepS);
+          this.updateSafetyTelemetry();
         }
         if (this.phase === "running") {
           this.updateOrbitProgress();
@@ -1960,6 +2201,7 @@ export class OrbitHook3DScene implements SceneScreen {
     );
     const militaryMissileTuning =
       this.militarySatelliteMissileTuning();
+    const threatDirector = this.threatDirector();
     const trajectory = this.releaseTrajectory();
     const orbitMetrics = calculateOrbitMetrics3D(
       player.position,
@@ -2060,6 +2302,62 @@ export class OrbitHook3DScene implements SceneScreen {
             HOOK_RANGE,
             DEFAULT_ORBIT_TARGET_READABILITY_CONFIG.nearOutMargin,
           );
+    const debrisWarningRemainingS = this.debrisState.warning
+      ? Math.max(
+          0,
+          this.debrisState.warning.launchAtSeconds -
+            this.debrisState.elapsedSeconds,
+        )
+      : null;
+    const hazards = [
+      ...(this.debrisState.warning
+        ? [
+            {
+              id: this.debrisState.warning.debrisId,
+              type: "high-speed-debris",
+              phase: "warning",
+              timeToImpactS: round(
+                debrisWarningRemainingS! +
+                  this.debrisTuning.flightToInterceptSeconds,
+                3,
+              ),
+              position: this.vectorState(
+                this.debrisState.warning.interceptPosition,
+              ),
+              screen: this.projectionState(
+                this.projectToScreen(
+                  this.debrisState.warning.interceptPosition,
+                ),
+              ),
+              counterplay:
+                "leave the orange path with one grapple move",
+            },
+          ]
+        : []),
+      ...(this.debrisState.debris
+        ? [
+            {
+              id: this.debrisState.debris.id,
+              type: "high-speed-debris",
+              phase: "active",
+              timeToImpactS: null,
+              position: this.vectorState(
+                this.debrisState.debris.position,
+              ),
+              velocity: this.vectorState(
+                this.debrisState.debris.velocity,
+              ),
+              screen: this.projectionState(
+                this.projectToScreen(
+                  this.debrisState.debris.position,
+                ),
+              ),
+              counterplay:
+                "leave the orange path with one grapple move",
+            },
+          ]
+        : []),
+    ];
 
     return {
       mode: "orbit-hook-3d-p1",
@@ -2458,6 +2756,7 @@ export class OrbitHook3DScene implements SceneScreen {
       },
       defense: {
         phase: this.missileState.phase,
+        evasionChoices: this.missileEvasionChoices(),
         elapsedS: round(this.missileState.elapsedSeconds, 3),
         nextWarningInS: this.militarySatelliteState.captured
           ? null
@@ -2563,8 +2862,9 @@ export class OrbitHook3DScene implements SceneScreen {
           : null,
         suppressNewWarnings:
           this.militarySatelliteState.captured ||
-          this.dangerExposureS > 0 ||
-          this.missileWarningSuppressS > 0,
+          (this.bossStageEnabled &&
+            this.bossStageState.phase !== "active") ||
+          !threatDirector.allowedStarts.missile,
         warningSuppressRemainingS: round(
           this.missileWarningSuppressS,
           3,
@@ -2573,6 +2873,92 @@ export class OrbitHook3DScene implements SceneScreen {
         meshPickable: false,
         grappleTarget: false,
       },
+      threatDirector: {
+        budget: threatDirector.budget,
+        availableBudget: threatDirector.availableBudget,
+        activeCost: this.activeThreatCost(),
+        primaryThreat: this.primaryThreat(),
+        intensity: threatDirector.intensity,
+        intervalMultiplier: round(
+          threatDirector.intervalMultiplier,
+          3,
+        ),
+        recentHits20S: this.recentThreatHitTimes.length,
+        recentEvasions20S: this.recentThreatEvadeTimes.length,
+        recentHitRelief: threatDirector.recentHitRelief,
+        allowedStarts: threatDirector.allowedStarts,
+        suppressionRemainingS: round(
+          this.missileWarningSuppressS,
+          3,
+        ),
+        debris: {
+          phase: this.debrisState.phase,
+          nextWarningInS: round(
+            Math.max(
+              0,
+              this.debrisState.nextWarningAtSeconds -
+                this.debrisState.elapsedSeconds,
+            ),
+            3,
+          ),
+          warningRemainingS:
+            debrisWarningRemainingS === null
+              ? null
+              : round(debrisWarningRemainingS, 3),
+          stats: this.debrisState.stats,
+          lastEvent: this.debrisState.lastEvent?.type ?? null,
+          kind:
+            this.debrisState.warning?.kind ??
+            this.debrisState.debris?.kind ??
+            null,
+        },
+        tetherDisruption: {
+          phase: this.tetherDisruptionState.phase,
+          targetId: this.tetherDisruptionState.targetId,
+          warningRemainingS:
+            this.tetherDisruptionState.warningEndsAtSeconds === null
+              ? null
+              : round(
+                  Math.max(
+                    0,
+                    this.tetherDisruptionState
+                      .warningEndsAtSeconds -
+                      this.tetherDisruptionState.elapsedSeconds,
+                  ),
+                  3,
+                ),
+          stats: this.tetherDisruptionState.stats,
+        },
+        electronicWarfare: {
+          phase: this.electronicWarfareState.phase,
+          inside: this.electronicWarfareState.inside,
+          autoRechargePaused:
+            this.electronicWarfareState.inside,
+          zone:
+            this.electronicWarfareState.zone === null
+              ? null
+              : {
+                  id: this.electronicWarfareState.zone.id,
+                  center: this.vectorState(
+                    this.electronicWarfareState.zone.center,
+                  ),
+                  radius:
+                    this.electronicWarfareState.zone.radius,
+                  activatesAtS: round(
+                    this.electronicWarfareState.zone
+                      .activatesAtSeconds,
+                    3,
+                  ),
+                  endsAtS: round(
+                    this.electronicWarfareState.zone
+                      .endsAtSeconds,
+                    3,
+                  ),
+                },
+          stats: this.electronicWarfareState.stats,
+        },
+      },
+      hazards,
       orbit: {
         speedRatio: round(
           magnitudeVector3(player.velocity) /
@@ -2588,6 +2974,36 @@ export class OrbitHook3DScene implements SceneScreen {
           orbitMetrics.apoapsis === null
             ? null
             : round(orbitMetrics.apoapsis, 3),
+        safetyTelemetry: {
+          recent5SRadiusMin: round(
+            this.safetyTelemetry.recentRadiusMinimum,
+            3,
+          ),
+          recent5SRadiusMax: round(
+            this.safetyTelemetry.recentRadiusMaximum,
+            3,
+          ),
+          innerRiskEntries:
+            this.safetyTelemetry.innerRiskEntries,
+          outerRiskEntries:
+            this.safetyTelemetry.outerRiskEntries,
+          unboundEntries: this.safetyTelemetry.unboundEntries,
+          lastActivityReturnS:
+            this.safetyTelemetry.lastActivityReturnSeconds === null
+              ? null
+              : round(
+                  this.safetyTelemetry
+                    .lastActivityReturnSeconds,
+                  3,
+                ),
+          nitrogenConsumed: round(
+            this.safetyTelemetry.nitrogenConsumed,
+            3,
+          ),
+          rescueCount: this.safetyTelemetry.rescueCount,
+          rescueHullLost: this.safetyTelemetry.rescueHullLost,
+          release3S: this.safetyTelemetry.lastRelease,
+        },
         dangerState: this.dangerState,
         forecast: this.orbitSafety.forecast,
         actualZone: this.orbitSafety.actualZone,
@@ -2603,6 +3019,35 @@ export class OrbitHook3DScene implements SceneScreen {
               ),
         dangerExposureS: round(this.dangerExposureS, 3),
         dangerGraceS: DANGER_GRACE_SECONDS,
+        guardrail: {
+          phase: this.orbitGuardrailState.phase,
+          phaseElapsedS: round(
+            this.orbitGuardrailState.phaseElapsedSeconds,
+            3,
+          ),
+          risk: round(this.orbitGuardrailState.risk, 3),
+          correctionAcceleration: this.vectorState(
+            this.orbitGuardrailState.correctionAcceleration,
+          ),
+          releaseGraceRemainingS: round(
+            this.orbitGuardrailState
+              .releaseGraceRemainingSeconds,
+            3,
+          ),
+          rescueProtectionRemainingS: round(
+            this.orbitGuardrailState
+              .rescueProtectionRemainingSeconds,
+            3,
+          ),
+          rescueCount: this.orbitGuardrailState.rescueCount,
+          lastRescueAtS:
+            this.orbitGuardrailState.lastRescueAtSeconds === null
+              ? null
+              : round(
+                  this.orbitGuardrailState.lastRescueAtSeconds,
+                  3,
+                ),
+        },
         recoveryAnchor: this.recoveryAnchorState(),
       },
       nitrogen: {
@@ -3126,11 +3571,37 @@ export class OrbitHook3DScene implements SceneScreen {
     return createOrbitSimulation(bodies);
   }
 
+  private applyOrbitGuardrailTestScenario(): void {
+    if (this.orbitGuardrailTestMode === "none") return;
+    const player = this.playerBody();
+    const outward = normalizeVector3(player.position);
+    const tangent = normalizeVector3(player.velocity);
+    const radius =
+      this.orbitGuardrailTestMode === "inner" ? 102 : 244;
+    const radialSpeed =
+      this.orbitGuardrailTestMode === "inner" ? -4 : 8;
+    const testPlayer: OrbitBody3D = {
+      ...player,
+      position: scaleVector3(outward, radius),
+      velocity: addVector3(
+        scaleVector3(outward, radialSpeed),
+        scaleVector3(tangent, 8),
+      ),
+    };
+    this.simulation = {
+      ...this.simulation,
+      bodies: this.simulation.bodies.map((body) =>
+        body.id === PLAYER_ID ? testPlayer : body,
+      ),
+    };
+  }
+
   private reset(): void {
     this.closeScreenshotPreview("idle");
     this.clearTouchGestureState();
     this.releaseGrapple("restart");
     this.simulation = this.createInitialSimulation();
+    this.applyOrbitGuardrailTestScenario();
     this.playerFacing = createOrbitPlayerFacingState(
       this.playerBody().velocity,
     );
@@ -3175,6 +3646,21 @@ export class OrbitHook3DScene implements SceneScreen {
     this.impactInvulnerabilityS = 0;
     this.missileWarningSuppressS = 0;
     this.missileState = createOrbitMissileState();
+    this.debrisState = createOrbitDebrisState(this.debrisTuning);
+    this.tetherDisruptionState =
+      createOrbitTetherDisruptionState(
+        this.tetherDisruptionTuning,
+      );
+    this.electronicWarfareState =
+      createOrbitElectronicWarfareState(
+        this.electronicWarfareTuning,
+      );
+    this.safetyTelemetry = createOrbitSafetyTelemetryState();
+    this.recentThreatHitTimes = [];
+    this.recentThreatEvadeTimes = [];
+    this.pendingTelemetryReleaseTargetId = null;
+    this.pendingNitrogenConsumed = 0;
+    this.pendingRescueHullLost = 0;
     this.missileInterceptorCooldownS = 0;
     this.militarySatelliteState =
       createMilitarySatelliteState();
@@ -3185,6 +3671,11 @@ export class OrbitHook3DScene implements SceneScreen {
     this.missileLaunchMarker.setEnabled(false);
     this.missileTrailLine.setEnabled(false);
     this.missileDetonation.setEnabled(false);
+    this.debrisVisual.setEnabled(false);
+    this.debrisWarningLine.setEnabled(false);
+    this.debrisWarningMarker.setEnabled(false);
+    this.tetherDisruptionPulse.setEnabled(false);
+    this.ewZoneVisual.setEnabled(false);
     this.missileTrail = Array.from(
       { length: MISSILE_TRAIL_SAMPLE_COUNT },
       () => toBabylon(this.playerBody().position),
@@ -3236,6 +3727,8 @@ export class OrbitHook3DScene implements SceneScreen {
     this.dangerExposureS = 0;
     this.dangerState = "safe";
     this.previousOrbitRisk = null;
+    this.orbitGuardrailState = createOrbitGuardrailState();
+    this.guardrailReleaseGraceTriggered = false;
     this.orbitSafety = this.calculateCurrentOrbitSafety(null);
     this.previousOrbitRisk = this.orbitSafety.risk;
     this.nitrogenState = createNitrogenState(NITROGEN_RECOVERY);
@@ -3331,15 +3824,103 @@ export class OrbitHook3DScene implements SceneScreen {
     this.services.audio.playCue(outcome === "complete" ? "event" : "impact");
   }
 
+  private updateOrbitGuardrail(deltaS: number): void {
+    const player = this.playerBody();
+    const safety = this.calculateCurrentOrbitSafety(
+      this.previousOrbitRisk,
+    );
+    const result = advanceOrbitGuardrail(
+      this.orbitGuardrailState,
+      {
+        deltaSeconds: deltaS,
+        elapsedSeconds: this.simulation.elapsedSeconds,
+        position: player.position,
+        velocity: player.velocity,
+        safety,
+        gravityMu: PHYSICS.gravityMu,
+        earthCollisionRadius:
+          PHYSICS.earthRadius +
+          TUNING.objectScales.playerDrone.collisionRadius,
+        releaseGraceTriggered:
+          this.guardrailReleaseGraceTriggered,
+      },
+    );
+    this.guardrailReleaseGraceTriggered = false;
+    this.orbitGuardrailState = result.state;
+
+    if (result.rescue !== null) {
+      this.pointerHeld = false;
+      this.releaseGrapple("orbit-rescue");
+      this.guardrailReleaseGraceTriggered = false;
+      const rescuedPlayer: OrbitBody3D = {
+        ...player,
+        position: result.rescue.position,
+        velocity: result.rescue.velocity,
+      };
+      this.simulation = {
+        ...this.simulation,
+        bodies: this.simulation.bodies.map((body) =>
+          body.id === PLAYER_ID ? rescuedPlayer : body,
+        ),
+      };
+      const damage = applyDurabilityDamage(this.durability, 1);
+      this.durability = damage.next;
+      this.pendingRescueHullLost += 1;
+      this.flowMultiplier = 1;
+      this.lastFlowEventAtS = null;
+      this.score = Math.max(
+        0,
+        this.score - ORBIT_RESCUE_SCORE_PENALTY,
+      );
+      this.dangerExposureS = 0;
+      this.previousOrbitRisk = null;
+      this.impactInvulnerabilityS = Math.max(
+        this.impactInvulnerabilityS,
+        ORBIT_RESCUE_PROTECTION_SECONDS,
+      );
+      this.missileWarningSuppressS =
+        MISSILE_WARNING_SUPPRESS_SECONDS;
+      this.orbitSafety = this.calculateCurrentOrbitSafety(null);
+      this.lastTransition =
+        `orbit-rescue:${result.rescue.targetRadius.toFixed(0)}`;
+      this.startFeedbackPulse(
+        "#63e8ff",
+        result.rescue.position,
+      );
+      this.services.audio.playCue("impact");
+      this.services.toast(
+        `긴급 궤도 복귀 · HULL ${this.durability.current}/${this.durability.maximum} · SCORE -${ORBIT_RESCUE_SCORE_PENALTY}`,
+        3000,
+      );
+      if (damage.becameDestroyed) {
+        this.finishRun("crashed");
+      }
+      return;
+    }
+
+    if (
+      result.correctedVelocity.x !== player.velocity.x ||
+      result.correctedVelocity.y !== player.velocity.y ||
+      result.correctedVelocity.z !== player.velocity.z
+    ) {
+      const correctedPlayer: OrbitBody3D = {
+        ...player,
+        velocity: result.correctedVelocity,
+      };
+      this.simulation = {
+        ...this.simulation,
+        bodies: this.simulation.bodies.map((body) =>
+          body.id === PLAYER_ID ? correctedPlayer : body,
+        ),
+      };
+    }
+  }
+
   private updateDangerState(deltaS: number): void {
     this.orbitSafety = this.calculateCurrentOrbitSafety(
       this.previousOrbitRisk,
     );
     this.previousOrbitRisk = this.orbitSafety.risk;
-    if (this.orbitSafety.actualZone === "collision") {
-      this.finishRun("crashed");
-      return;
-    }
 
     this.dangerState =
       this.orbitSafety.forecast === "inner-risk"
@@ -3363,9 +3944,6 @@ export class OrbitHook3DScene implements SceneScreen {
       tuning: NITROGEN_RECOVERY,
     });
     this.dangerExposureS = exposure.exposureSeconds;
-    if (exposure.expired) {
-      this.finishRun("crashed");
-    }
   }
 
   private updateDriftPendingOffers(): void {
@@ -4262,6 +4840,7 @@ export class OrbitHook3DScene implements SceneScreen {
     playerEnd: OrbitBody3D,
   ): void {
     const missileTuning = this.militarySatelliteMissileTuning();
+    const director = this.threatDirector();
     const result = advanceOrbitMissileState(this.missileState, {
       deltaSeconds: deltaS,
       playerStart: {
@@ -4280,14 +4859,448 @@ export class OrbitHook3DScene implements SceneScreen {
         this.militarySatelliteState.captured ||
         (this.bossStageEnabled &&
           this.bossStageState.phase !== "active") ||
-        this.dangerExposureS > 0 ||
-        this.missileWarningSuppressS > 0,
+        !director.allowedStarts.missile,
     }, missileTuning);
     this.missileState = result.state;
     result.events.forEach((event) =>
       this.handleEarthDefenseEvent(event),
     );
     this.tryInterceptEarthDefenseMissile();
+  }
+
+  private updateThreatHistory(): void {
+    const cutoff = this.simulation.elapsedSeconds - 20;
+    this.recentThreatHitTimes =
+      this.recentThreatHitTimes.filter((at) => at >= cutoff);
+    this.recentThreatEvadeTimes =
+      this.recentThreatEvadeTimes.filter((at) => at >= cutoff);
+  }
+
+  private updateTetherDisruption(deltaS: number): void {
+    const targetId =
+      this.grappleState === "latched"
+        ? (this.simulation.hook?.bodyBId ?? null)
+        : null;
+    const director = this.threatDirector();
+    const partBreakImminent =
+      targetId === MILITARY_SATELLITE_ID &&
+      militarySatelliteTearProgress(
+        this.militarySatelliteState,
+        this.effectiveMilitarySatelliteTuning(),
+      ) >= 0.72;
+    const result = advanceOrbitTetherDisruption(
+      this.tetherDisruptionState,
+      {
+        deltaSeconds: deltaS,
+        grappleTargetId: targetId,
+        suppressNewWarnings:
+          this.militarySatelliteState.captured ||
+          !director.allowedStarts["tether-pulse"],
+        cancelActiveWarning: partBreakImminent,
+      },
+      {
+        ...this.tetherDisruptionTuning,
+        intervalSeconds:
+          this.tetherDisruptionTuning.intervalSeconds *
+          director.intervalMultiplier,
+      },
+    );
+    this.tetherDisruptionState = result.state;
+    result.events.forEach((event) =>
+      this.handleTetherDisruptionEvent(event),
+    );
+  }
+
+  private handleTetherDisruptionEvent(
+    event: OrbitTetherDisruptionEvent,
+  ): void {
+    if (event.type === "warning-started") {
+      this.lastTransition = `tether-pulse-warning:${event.targetId}`;
+      this.services.audio.playCue("alert");
+      this.services.toast(
+        "⚠ 갈고리 역전류 · 붉은 펄스가 닿기 전에 갈고리를 해제하세요",
+        2200,
+      );
+      return;
+    }
+    if (event.type === "avoided") {
+      this.flowMultiplier = Math.min(
+        FLOW_MAX,
+        this.flowMultiplier + FLOW_STEP,
+      );
+      this.lastFlowEventAtS = event.atSeconds;
+      this.recentThreatEvadeTimes.push(event.atSeconds);
+      this.score += 100;
+      this.lastTransition = `tether-pulse-avoided:${event.targetId}`;
+      this.services.audio.playCue("event");
+      return;
+    }
+    this.pointerHeld = false;
+    this.releaseGrapple("tether-disruption");
+    this.flowMultiplier = 1;
+    this.lastFlowEventAtS = null;
+    this.score = Math.max(0, this.score - 75);
+    this.lastTransition = `tether-pulse-cut:${event.targetId}`;
+    this.startFeedbackPulse("#ff365d");
+    this.services.audio.playCue("impact");
+    this.services.toast(
+      "갈고리 절단 · FLOW 초기화 · SCORE -75",
+      2400,
+    );
+  }
+
+  private updateElectronicWarfare(deltaS: number): void {
+    const player = this.playerBody();
+    const director = this.threatDirector();
+    const result = advanceOrbitElectronicWarfare(
+      this.electronicWarfareState,
+      {
+        deltaSeconds: deltaS,
+        playerPosition: player.position,
+        playerVelocity: player.velocity,
+        suppressNewWarnings:
+          this.militarySatelliteState.captured ||
+          !director.allowedStarts["electronic-warfare"],
+      },
+      {
+        ...this.electronicWarfareTuning,
+        intervalSeconds:
+          this.electronicWarfareTuning.intervalSeconds *
+          director.intervalMultiplier,
+      },
+    );
+    this.electronicWarfareState = result.state;
+    result.events.forEach((event) =>
+      this.handleElectronicWarfareEvent(event),
+    );
+  }
+
+  private handleElectronicWarfareEvent(
+    event: OrbitElectronicWarfareEvent,
+  ): void {
+    if (event.type === "warning-started") {
+      this.lastTransition = `ew-warning:${event.zoneId}`;
+      this.services.audio.playCue("alert");
+      this.services.toast(
+        "⚠ 전자전 구역 전개 · 보라색 영역에서 N₂ 충전과 원거리 표식이 차단됩니다",
+        2600,
+      );
+      return;
+    }
+    if (event.type === "activated") {
+      this.lastTransition = `ew-active:${event.zoneId}`;
+      return;
+    }
+    if (event.type === "entered") {
+      this.lastTransition = `ew-entered:${event.zoneId}`;
+      this.services.audio.playCue("alert");
+      return;
+    }
+    if (event.type === "exited") {
+      this.lastTransition = `ew-exited:${event.zoneId}`;
+      return;
+    }
+    this.lastTransition = `ew-ended:${event.zoneId}`;
+  }
+
+  private updateSafetyTelemetry(): void {
+    const player = this.playerBody();
+    const radius = magnitudeVector3(player.position);
+    const metrics = calculateOrbitMetrics3D(
+      player.position,
+      player.velocity,
+      PHYSICS.gravityMu,
+    );
+    this.safetyTelemetry = advanceOrbitSafetyTelemetry(
+      this.safetyTelemetry,
+      {
+        sample: {
+          atSeconds: this.simulation.elapsedSeconds,
+          radius,
+          periapsis: metrics.periapsis,
+          apoapsis:
+            metrics.apoapsis ??
+            TUNING.orbit.outerDangerRadius * 2,
+        },
+        forecast: this.orbitSafety.forecast,
+        insideActivityBand:
+          radius >= TUNING.orbit.activityRadius.min &&
+          radius <= TUNING.orbit.activityRadius.max,
+        nitrogenConsumed: this.pendingNitrogenConsumed,
+        rescueHullLost: this.pendingRescueHullLost,
+        release:
+          this.pendingTelemetryReleaseTargetId === null
+            ? undefined
+            : {
+                targetId:
+                  this.pendingTelemetryReleaseTargetId,
+              },
+      },
+    );
+    this.pendingNitrogenConsumed = 0;
+    this.pendingRescueHullLost = 0;
+    this.pendingTelemetryReleaseTargetId = null;
+  }
+
+  private threatDirector(): OrbitThreatDirectorSnapshot {
+    const activeThreats: OrbitThreatKind[] = [];
+    if (
+      this.missileState.warning !== null ||
+      this.missileState.missile !== null
+    ) {
+      activeThreats.push("missile");
+    }
+    if (
+      this.debrisState.warning !== null ||
+      this.debrisState.debris !== null
+    ) {
+      activeThreats.push("debris");
+    }
+    if (this.tetherDisruptionState.phase === "warning") {
+      activeThreats.push("tether-pulse");
+    }
+    if (
+      this.electronicWarfareState.phase === "warning" ||
+      this.electronicWarfareState.phase === "active"
+    ) {
+      activeThreats.push("electronic-warfare");
+    }
+    return resolveOrbitThreatDirector({
+      elapsedSeconds: this.simulation.elapsedSeconds,
+      stageProfile: this.stageProfile.id,
+      bossActive: this.bossStageState.phase === "active",
+      bossActivatedAtSeconds:
+        this.bossStageState.activatedAtSeconds,
+      removedMilitaryParts:
+        this.militarySatelliteState.removedParts,
+      hull: this.durability.current,
+      recentHits: this.recentThreatHitTimes.length,
+      recentEvasions: this.recentThreatEvadeTimes.length,
+      hardSuppressed:
+        this.missileWarningSuppressS > 0 ||
+        this.orbitGuardrailState.phase === "guard" ||
+        this.orbitGuardrailState.phase === "rescue" ||
+        this.dangerExposureS > 0,
+      partBreakImminent:
+        this.grappleState === "latched" &&
+        this.simulation.hook?.bodyBId ===
+          MILITARY_SATELLITE_ID &&
+        militarySatelliteTearProgress(
+          this.militarySatelliteState,
+          this.effectiveMilitarySatelliteTuning(),
+        ) >= 0.72,
+      activeThreats,
+      activeCost: this.activeThreatCost(),
+    });
+  }
+
+  private activeThreatCost(): number {
+    const missileCost =
+      this.missileState.warning !== null ||
+      this.missileState.missile !== null
+        ? 2
+        : 0;
+    const debrisKind =
+      this.debrisState.warning?.kind ??
+      this.debrisState.debris?.kind ??
+      "light";
+    const debrisCost =
+      this.debrisState.warning !== null ||
+      this.debrisState.debris !== null
+        ? orbitThreatCost("debris", debrisKind)
+        : 0;
+    const tetherCost =
+      this.tetherDisruptionState.phase === "warning" ? 1 : 0;
+    const ewCost =
+      this.electronicWarfareState.phase === "warning" ||
+      this.electronicWarfareState.phase === "active"
+        ? 1
+        : 0;
+    return missileCost + debrisCost + tetherCost + ewCost;
+  }
+
+  private primaryThreat():
+    | "missile"
+    | "debris"
+    | "tether-pulse"
+    | "electronic-warfare"
+    | null {
+    if (
+      this.missileState.warning !== null ||
+      this.missileState.missile !== null
+    ) {
+      return "missile";
+    }
+    if (
+      this.debrisState.warning !== null ||
+      this.debrisState.debris !== null
+    ) {
+      return "debris";
+    }
+    if (this.tetherDisruptionState.phase === "warning") {
+      return "tether-pulse";
+    }
+    if (
+      this.electronicWarfareState.phase === "warning" ||
+      this.electronicWarfareState.phase === "active"
+    ) {
+      return "electronic-warfare";
+    }
+    return null;
+  }
+
+  private updateDebrisThreat(
+    deltaS: number,
+    playerStart: OrbitBody3D,
+    playerEnd: OrbitBody3D,
+  ): void {
+    const director = this.threatDirector();
+    const requestedVariant =
+      this.debrisTestVariant ??
+      orbitDebrisVariantForSequence(
+        this.debrisState.nextSequence,
+        director.intensity,
+      );
+    const variant: OrbitDebrisKind =
+      this.debrisTestVariant !== null ||
+      orbitThreatCost("debris", requestedVariant) <=
+      director.availableBudget
+        ? requestedVariant
+        : "light";
+    const tuning = this.effectiveDebrisTuning(director);
+    const result = advanceOrbitDebrisState(
+      this.debrisState,
+      {
+        deltaSeconds: deltaS,
+        playerStart: {
+          position: playerStart.position,
+          velocity: playerStart.velocity,
+          collisionRadius:
+            TUNING.objectScales.playerDrone.collisionRadius,
+        },
+        playerEnd: {
+          position: playerEnd.position,
+          velocity: playerEnd.velocity,
+          collisionRadius:
+            TUNING.objectScales.playerDrone.collisionRadius,
+        },
+        suppressNewWarnings:
+          !director.allowedStarts.debris ||
+          this.impactInvulnerabilityS > 0,
+        variant,
+      },
+      tuning,
+    );
+    this.debrisState = result.state;
+    result.events.forEach((event) =>
+      this.handleDebrisEvent(event),
+    );
+  }
+
+  private effectiveDebrisTuning(
+    director = this.threatDirector(),
+  ): OrbitDebrisTuning {
+    return {
+      ...this.debrisTuning,
+      intervalSeconds:
+        this.debrisTuning.intervalSeconds *
+        director.intervalMultiplier,
+    };
+  }
+
+  private handleDebrisEvent(event: OrbitDebrisEvent): void {
+    if (event.type === "warning-started") {
+      this.lastTransition = `debris-warning:${event.debrisId}`;
+      this.services.audio.playCue("alert");
+      this.services.toast(
+        "⚠ 고속 파편 접근 · 주황 진행선을 벗어나세요",
+        2400,
+      );
+      return;
+    }
+    if (event.type === "launched") {
+      this.lastTransition = `debris-launched:${event.debrisId}`;
+      return;
+    }
+    if (event.type === "evaded") {
+      this.flowMultiplier = Math.min(
+        FLOW_MAX,
+        this.flowMultiplier + FLOW_STEP,
+      );
+      this.lastFlowEventAtS = event.atSeconds;
+      this.recentThreatEvadeTimes.push(event.atSeconds);
+      const reward = Math.round(100 * this.flowMultiplier);
+      this.score += reward;
+      this.lastTransition = `debris-evaded:${event.debrisId}`;
+      this.startFeedbackPulse("#ffb347");
+      this.services.audio.playCue("event");
+      this.services.toast(
+        `${event.kind.toUpperCase()} DEBRIS EVADED · +${reward} · 최근접 ${event.closestApproach.toFixed(1)} GU`,
+        2200,
+      );
+      return;
+    }
+    if (event.type === "impact") {
+      this.applyDebrisImpact(event);
+      return;
+    }
+    this.lastTransition = `debris-expired:${event.debrisId}`;
+  }
+
+  private applyDebrisImpact(
+    event: Extract<OrbitDebrisEvent, { readonly type: "impact" }>,
+  ): void {
+    if (this.impactInvulnerabilityS > 0) {
+      this.lastTransition =
+        `debris-impact-guarded:${event.debrisId}`;
+      return;
+    }
+    this.pointerHeld = false;
+    this.releaseGrapple("debris-impact");
+    const player = this.playerBody();
+    const kickedPlayer: OrbitBody3D = {
+      ...player,
+      velocity: addVector3(
+        player.velocity,
+        scaleVector3(event.impulse, 1 / player.mass),
+      ),
+    };
+    this.simulation = {
+      ...this.simulation,
+      bodies: this.simulation.bodies.map((body) =>
+        body.id === PLAYER_ID ? kickedPlayer : body,
+      ),
+    };
+    const damage = applyDurabilityDamage(
+      this.durability,
+      event.damage,
+    );
+    this.durability = damage.next;
+    this.recentThreatHitTimes.push(event.atSeconds);
+    this.impactInvulnerabilityS =
+      IMPACT_INVULNERABILITY_SECONDS;
+    this.missileWarningSuppressS =
+      MISSILE_WARNING_SUPPRESS_SECONDS;
+    this.flowMultiplier = 1;
+    this.lastFlowEventAtS = null;
+    this.score = Math.max(0, this.score - 50);
+    this.lastImpact = {
+      atS: event.atSeconds,
+      source: "debris",
+      sourceId: event.debrisId,
+      approachSpeed: event.relativeSpeed,
+      hullAfter: this.durability.current,
+    };
+    this.lastTransition = `debris-impact:${event.debrisId}`;
+    this.startFeedbackPulse("#ff8c42", event.position);
+    this.services.audio.playCue("impact");
+    this.services.toast(
+      `고속 파편 피격 · HULL ${this.durability.current}/${this.durability.maximum}`,
+      2600,
+    );
+    if (damage.becameDestroyed) {
+      this.finishRun("crashed");
+    }
   }
 
   private tryInterceptEarthDefenseMissile(): void {
@@ -4333,12 +5346,15 @@ export class OrbitHook3DScene implements SceneScreen {
     const modifiers = militarySatelliteAttackModifiers(
       this.militarySatelliteState,
     );
+    const intervalMultiplier =
+      this.threatDirector().intervalMultiplier;
     return {
       ...DEFAULT_ORBIT_MISSILE_TUNING,
       warningSeconds: modifiers.warningSeconds,
       warningPredictionLeadSeconds:
         modifiers.warningPredictionLeadSeconds,
-      launchIntervalSeconds: modifiers.launchIntervalSeconds,
+      launchIntervalSeconds:
+        modifiers.launchIntervalSeconds * intervalMultiplier,
       maximumTurnRadiansPerSecond:
         DEFAULT_ORBIT_MISSILE_TUNING.maximumTurnRadiansPerSecond *
         modifiers.maximumTurnMultiplier,
@@ -4358,7 +5374,7 @@ export class OrbitHook3DScene implements SceneScreen {
         deltaSeconds: deltaS,
         latchedToSatellite,
         tension: latchedToSatellite
-          ? (hookForces?.tension ?? 0)
+          ? (hookForces === null ? 0 : this.currentTension)
           : 0,
       },
       this.effectiveMilitarySatelliteTuning(),
@@ -4465,6 +5481,7 @@ export class OrbitHook3DScene implements SceneScreen {
         this.flowMultiplier + FLOW_STEP,
       );
       this.lastFlowEventAtS = event.atSeconds;
+      this.recentThreatEvadeTimes.push(event.atSeconds);
       this.score += Math.round(150 * this.flowMultiplier);
       this.lastTransition = `missile-near-miss:${event.missileId}`;
       this.startFeedbackPulse("#ffd166");
@@ -4516,6 +5533,7 @@ export class OrbitHook3DScene implements SceneScreen {
       event.damage,
     );
     this.durability = damage.next;
+    this.recentThreatHitTimes.push(event.atSeconds);
     this.impactInvulnerabilityS = IMPACT_INVULNERABILITY_SECONDS;
     this.missileWarningSuppressS = MISSILE_WARNING_SUPPRESS_SECONDS;
     this.flowMultiplier = 1;
@@ -4742,6 +5760,9 @@ export class OrbitHook3DScene implements SceneScreen {
   }
 
   private releaseGrapple(reason: string): void {
+    const releasedActiveGrapple =
+      this.grappleState !== "idle" ||
+      Boolean(this.simulation?.hook);
     const targetId =
       this.simulation?.hook?.bodyBId ?? this.pendingTargetId;
     if (this.simulation?.hook) {
@@ -4762,6 +5783,9 @@ export class OrbitHook3DScene implements SceneScreen {
           captureBlend: hookForces?.captureBlend ?? 0,
           captureForce: hookForces?.captureForceMagnitude ?? 0,
         };
+        if (reason !== "restart" && reason !== "dispose") {
+          this.pendingTelemetryReleaseTargetId = targetId;
+        }
       }
       this.services.audio.playCue("event");
     }
@@ -4776,6 +5800,13 @@ export class OrbitHook3DScene implements SceneScreen {
     this.services.audio.setThruster(false);
     this.hookHead.setEnabled(false);
     this.ropeTube.setEnabled(false);
+    if (
+      releasedActiveGrapple &&
+      reason !== "restart" &&
+      reason !== "dispose"
+    ) {
+      this.guardrailReleaseGraceTriggered = true;
+    }
     if (
       !this.pointerHeld &&
       this.activeTouchPointers.size > 0 &&
@@ -4959,6 +5990,8 @@ export class OrbitHook3DScene implements SceneScreen {
     this.spinTargets(deltaS);
     this.updateSceneryVisuals(deltaS);
     this.updateMissileVisuals();
+    this.updateDebrisVisuals();
+    this.updateDisruptionVisuals();
 
     if (!this.pointerInitialized) {
       const rect = this.canvas.getBoundingClientRect();
@@ -5343,6 +6376,9 @@ export class OrbitHook3DScene implements SceneScreen {
   private targetReadabilityCandidates(): OrbitTargetReadabilityCandidate[] {
     const player = this.playerBody();
     const focusTargetId = this.focusTargetId();
+    const missileEvasionChoices = new Set(
+      this.missileEvasionChoices(),
+    );
     const grappleTargetId =
       this.simulation.hook?.bodyBId ?? this.pendingTargetId;
     return ALL_TARGETS.map((definition) => {
@@ -5361,7 +6397,8 @@ export class OrbitHook3DScene implements SceneScreen {
           focused: focusTargetId === definition.id,
           selected:
             this.selectedTarget === definition.id ||
-            this.recoveryAnchorId === definition.id,
+            this.recoveryAnchorId === definition.id ||
+            missileEvasionChoices.has(definition.id),
           grappled: grappleTargetId === definition.id,
         };
       }
@@ -5390,19 +6427,80 @@ export class OrbitHook3DScene implements SceneScreen {
         focused: focusTargetId === definition.id,
         selected:
           this.selectedTarget === definition.id ||
-          this.recoveryAnchorId === definition.id,
+          this.recoveryAnchorId === definition.id ||
+          missileEvasionChoices.has(definition.id),
         grappled: grappleTargetId === definition.id,
       };
     });
   }
 
+  private missileEvasionChoices(): readonly string[] {
+    if (
+      this.missileState.warning === null &&
+      this.missileState.missile === null
+    ) {
+      return [];
+    }
+    const player = this.playerBody();
+    const playerRadius = magnitudeVector3(player.position);
+    const candidates = ALL_TARGETS.flatMap((definition) => {
+      const body = this.bodyByIdOrNull(definition.id);
+      if (
+        body === null ||
+        definition.id === MILITARY_SATELLITE_ID ||
+        this.driftPendingOffers.has(definition.id)
+      ) {
+        return [];
+      }
+      return [
+        {
+          id: definition.id,
+          radius: magnitudeVector3(body.position),
+          distance: magnitudeVector3(
+            subtractVector3(body.position, player.position),
+          ),
+        },
+      ];
+    });
+    const closest = (
+      side: "inner" | "outer",
+    ): string | null =>
+      candidates
+        .filter((candidate) =>
+          side === "inner"
+            ? candidate.radius < playerRadius - 1
+            : candidate.radius > playerRadius + 1,
+        )
+        .sort((a, b) => a.distance - b.distance)[0]?.id ?? null;
+    return [closest("inner"), closest("outer")].filter(
+      (id): id is string => id !== null,
+    );
+  }
+
   private updateTargetMarkers(): void {
+    const markerCandidates = this.targetReadabilityCandidates();
+    const ewFilteredCandidates =
+      this.electronicWarfareState.inside
+        ? markerCandidates.filter(
+            (candidate) =>
+              candidate.focused ||
+              candidate.selected ||
+              candidate.grappled ||
+              candidate.worldDistance <=
+                this.effectiveHookRange() * 1.25,
+          )
+        : markerCandidates;
     const selection = selectOrbitTargetIndicators(
-      this.targetReadabilityCandidates(),
+      ewFilteredCandidates,
       {
         hookRange: this.effectiveHookRange(),
         markerBudget:
-          ORBIT_SPAWN_DENSITY_BUDGET.screen.markerMaximum,
+          this.electronicWarfareState.inside
+            ? Math.min(
+                3,
+                ORBIT_SPAWN_DENSITY_BUDGET.screen.markerMaximum,
+              )
+            : ORBIT_SPAWN_DENSITY_BUDGET.screen.markerMaximum,
         labelBudget: 1,
       },
     );
@@ -5902,6 +7000,125 @@ export class OrbitHook3DScene implements SceneScreen {
     }
   }
 
+  private updateDebrisVisuals(): void {
+    const threatVisualsEnabled = this.phase === "running";
+    const warning = threatVisualsEnabled
+      ? this.debrisState.warning
+      : null;
+    if (warning) {
+      this.debrisWarningLine = MeshBuilder.CreateDashedLines(
+        "orbit-3d-debris-warning-line",
+        {
+          points: [
+            toBabylon(warning.pathStart),
+            toBabylon(warning.pathEnd),
+          ],
+          instance: this.debrisWarningLine,
+        },
+        this.scene,
+      );
+      this.debrisWarningLine.setEnabled(true);
+      this.debrisWarningMarker.position.copyFrom(
+        toBabylon(warning.interceptPosition),
+      );
+      const pulse =
+        1 + Math.sin(this.visualElapsedS * 14) * 0.2;
+      this.debrisWarningMarker.scaling.setAll(pulse);
+      this.debrisWarningMarker.setEnabled(true);
+    } else {
+      this.debrisWarningLine.setEnabled(false);
+      this.debrisWarningMarker.setEnabled(false);
+    }
+
+    const debris = threatVisualsEnabled
+      ? this.debrisState.debris
+      : null;
+    if (debris) {
+      this.debrisVisual.position.copyFrom(
+        toBabylon(debris.position),
+      );
+      this.debrisVisual.scaling.setAll(
+        debris.kind === "cluster"
+          ? 1.65
+          : debris.kind === "panel"
+            ? 1.35
+            : 1,
+      );
+      const forward = toBabylon(debris.velocity).normalize();
+      const outward = toBabylon(debris.position).normalize();
+      let right = Vector3.Cross(outward, forward);
+      if (right.lengthSquared() < 1e-6) {
+        right = Vector3.Right();
+      }
+      right.normalize();
+      const up = Vector3.Cross(forward, right).normalize();
+      this.debrisVisual.rotationQuaternion =
+        Quaternion.FromLookDirectionLH(forward.scale(-1), up);
+      this.debrisVisual.setEnabled(true);
+    } else {
+      this.debrisVisual.setEnabled(false);
+    }
+  }
+
+  private updateDisruptionVisuals(): void {
+    const tether = this.tetherDisruptionState;
+    const tetherTarget =
+      tether.phase === "warning" && tether.targetId !== null
+        ? this.bodyByIdOrNull(tether.targetId)
+        : null;
+    if (
+      tetherTarget !== null &&
+      tether.warningStartedAtSeconds !== null &&
+      tether.warningEndsAtSeconds !== null
+    ) {
+      const duration = Math.max(
+        1e-6,
+        tether.warningEndsAtSeconds -
+          tether.warningStartedAtSeconds,
+      );
+      const progress = clamp01(
+        (tether.elapsedSeconds -
+          tether.warningStartedAtSeconds) /
+          duration,
+      );
+      const start = tetherTarget.position;
+      const end = this.playerBody().position;
+      this.tetherDisruptionPulse.position.copyFrom(
+        toBabylon(
+          addVector3(
+            start,
+            scaleVector3(subtractVector3(end, start), progress),
+          ),
+        ),
+      );
+      this.tetherDisruptionPulse.scaling.setAll(
+        0.85 + Math.sin(this.visualElapsedS * 18) * 0.18,
+      );
+      this.tetherDisruptionPulse.setEnabled(true);
+    } else {
+      this.tetherDisruptionPulse.setEnabled(false);
+    }
+
+    const ew = this.electronicWarfareState;
+    if (
+      this.phase === "running" &&
+      ew.zone !== null &&
+      (ew.phase === "warning" || ew.phase === "active")
+    ) {
+      this.ewZoneVisual.position.copyFrom(
+        toBabylon(ew.zone.center),
+      );
+      const pulse =
+        1 + Math.sin(this.visualElapsedS * 6) * 0.035;
+      this.ewZoneVisual.scaling.setAll(pulse);
+      this.ewZoneMaterial.alpha =
+        ew.phase === "warning" ? 0.08 : ew.inside ? 0.2 : 0.13;
+      this.ewZoneVisual.setEnabled(true);
+    } else {
+      this.ewZoneVisual.setEnabled(false);
+    }
+  }
+
   private updateSelection(preferProjected = false): void {
     const candidates = this.targetReadabilityCandidates();
     let exactPickedId: string | null = null;
@@ -6232,6 +7449,9 @@ export class OrbitHook3DScene implements SceneScreen {
       `${this.missileState.phase}:${this.timeLimitEnabled}:${this.lastTransition}:` +
       `${this.nitrogenState.phase}:${this.nitrogenState.fuel.toFixed(1)}:` +
       `${this.orbitSafety.forecast}:${this.orbitSafety.recoveryPhase}:${this.dangerExposureS.toFixed(2)}:` +
+      `${this.orbitGuardrailState.phase}:${this.orbitGuardrailState.risk.toFixed(2)}:` +
+      `${this.debrisState.phase}:${this.debrisState.lastEvent?.type ?? "none"}:` +
+      `${this.tetherDisruptionState.phase}:${this.electronicWarfareState.phase}:${this.electronicWarfareState.inside}:` +
       `${this.recoveryAnchorId ?? "no-recovery-anchor"}:` +
       `${this.runProgression.assemblyLevel}:${this.runProgression.assemblyProgress}:` +
       `${this.runProgression.pendingBlueprintChoices}:${this.runProgression.installedMilitaryModules.join(",")}:` +
@@ -6271,6 +7491,21 @@ export class OrbitHook3DScene implements SceneScreen {
           ),
         )
       : null;
+    const debrisWarningRemainingS = this.debrisState.warning
+      ? Math.max(
+          0,
+          this.debrisState.warning.launchAtSeconds -
+            this.debrisState.elapsedSeconds,
+        )
+      : null;
+    const debrisDistance = this.debrisState.debris
+      ? magnitudeVector3(
+          subtractVector3(
+            this.debrisState.debris.position,
+            player.position,
+          ),
+        )
+      : null;
     const defenseReadout =
       this.militarySatelliteState.captured
         ? "SECURED"
@@ -6284,6 +7519,10 @@ export class OrbitHook3DScene implements SceneScreen {
         ? `LOCK ${warningRemainingS.toFixed(1)}s`
         : missileDistance !== null
           ? `INBOUND ${missileDistance.toFixed(0)}`
+          : debrisWarningRemainingS !== null
+            ? `DEBRIS ${debrisWarningRemainingS.toFixed(1)}s`
+            : debrisDistance !== null
+              ? `DEBRIS ${debrisDistance.toFixed(0)}`
           : `SCAN ${Math.max(0, this.missileState.nextLaunchAtSeconds - this.missileState.elapsedSeconds - DEFAULT_ORBIT_MISSILE_TUNING.warningSeconds).toFixed(1)}s`;
     const extractionReadout =
       this.resources >= this.collectionGoal
@@ -6388,9 +7627,11 @@ export class OrbitHook3DScene implements SceneScreen {
     this.nitrogenValue.textContent =
       `${Math.round(nitrogenPercent * 100)}%`;
     this.nitrogenDeltaV.textContent =
-      `Δv ${remainingDeltaV.toFixed(1)} GU/s · +${(
-        NITROGEN_RECOVERY.autoRechargeFractionPerSecond * 100
-      ).toFixed(0)}%/s`;
+      this.electronicWarfareState.inside
+        ? `Δv ${remainingDeltaV.toFixed(1)} GU/s · EW JAMMED`
+        : `Δv ${remainingDeltaV.toFixed(1)} GU/s · +${(
+            NITROGEN_RECOVERY.autoRechargeFractionPerSecond * 100
+          ).toFixed(0)}%/s`;
     this.hudNitrogen.classList.toggle(
       "is-burning",
       this.nitrogenState.phase === "burning",
@@ -6426,23 +7667,106 @@ export class OrbitHook3DScene implements SceneScreen {
     const missileThreatActive =
       this.phase === "running" &&
       (warningRemainingS !== null || missileDistance !== null);
-    this.missileAlert.hidden = !missileThreatActive;
+    const missileEvasionLabel = this.missileEvasionChoices()
+      .map((id) => TARGET_BY_ID.get(id)?.shortLabel ?? id)
+      .join(" / ");
+    const debrisThreatActive =
+      this.phase === "running" &&
+      (debrisWarningRemainingS !== null || debrisDistance !== null);
+    const tetherThreatActive =
+      this.phase === "running" &&
+      this.tetherDisruptionState.phase === "warning";
+    const ewThreatActive =
+      this.phase === "running" &&
+      (this.electronicWarfareState.phase === "warning" ||
+        this.electronicWarfareState.phase === "active");
+    this.missileAlert.hidden =
+      !missileThreatActive &&
+      !debrisThreatActive &&
+      !tetherThreatActive &&
+      !ewThreatActive;
     this.missileAlert.classList.toggle(
       "is-inbound",
       missileDistance !== null,
+    );
+    this.missileAlert.classList.toggle(
+      "is-debris",
+      !missileThreatActive &&
+        !tetherThreatActive &&
+        debrisThreatActive,
+    );
+    this.missileAlert.classList.toggle(
+      "is-tether",
+      !missileThreatActive && tetherThreatActive,
+    );
+    this.missileAlert.classList.toggle(
+      "is-ew",
+      !missileThreatActive &&
+        !tetherThreatActive &&
+        !debrisThreatActive &&
+        ewThreatActive,
     );
     if (missileThreatActive) {
       this.missileAlert.innerHTML = warningRemainingS !== null
         ? `
           <small>MIL-SAT DEFENSE · TARGET LOCK</small>
           <strong>MISSILE WARNING</strong>
-          <span>${warningRemainingS.toFixed(1)}s · 갈고리로 궤도를 변경</span>
+          <span>${warningRemainingS.toFixed(1)}s · ${missileEvasionLabel || "내측/외측 표식"} 중 하나로 궤도를 변경</span>
         `
         : `
           <small>MIL-SAT DEFENSE · INBOUND</small>
           <strong>MISSILE ${missileDistance?.toFixed(1)} GU</strong>
           <span>유도 한계 밖으로 급선회</span>
         `;
+    } else if (tetherThreatActive) {
+      const remaining = Math.max(
+        0,
+        (this.tetherDisruptionState.warningEndsAtSeconds ?? 0) -
+          this.tetherDisruptionState.elapsedSeconds,
+      );
+      this.missileAlert.innerHTML = `
+        <small>TETHER COUNTERMEASURE · REVERSE CURRENT</small>
+        <strong>HOOK CUT ${remaining.toFixed(1)}s</strong>
+        <span>붉은 펄스가 닿기 전에 갈고리를 해제</span>
+      `;
+    } else if (debrisThreatActive) {
+      const debrisKind =
+        this.debrisState.warning?.kind ??
+        this.debrisState.debris?.kind ??
+        "light";
+      this.missileAlert.innerHTML =
+        debrisWarningRemainingS !== null
+          ? `
+            <small>ORBITAL DEBRIS · CROSSING PATH</small>
+            <strong>${debrisKind.toUpperCase()} DEBRIS WARNING</strong>
+            <span>${debrisWarningRemainingS.toFixed(1)}s · 주황 진행선을 벗어나세요</span>
+          `
+          : `
+            <small>ORBITAL DEBRIS · INBOUND</small>
+            <strong>${debrisKind.toUpperCase()} DEBRIS ${debrisDistance?.toFixed(1)} GU</strong>
+            <span>갈고리로 교차 지점을 회피</span>
+          `;
+    } else if (ewThreatActive) {
+      const zone = this.electronicWarfareState.zone;
+      const remaining =
+        zone === null
+          ? 0
+          : this.electronicWarfareState.phase === "warning"
+            ? Math.max(
+                0,
+                zone.activatesAtSeconds -
+                  this.electronicWarfareState.elapsedSeconds,
+              )
+            : Math.max(
+                0,
+                zone.endsAtSeconds -
+                  this.electronicWarfareState.elapsedSeconds,
+              );
+      this.missileAlert.innerHTML = `
+        <small>ELECTRONIC WARFARE · ${this.electronicWarfareState.inside ? "SIGNAL JAMMED" : "ZONE DEPLOYED"}</small>
+        <strong>EW ${remaining.toFixed(1)}s</strong>
+        <span>${this.electronicWarfareState.inside ? "N₂ 자동 충전 및 원거리 표식 차단" : "보라색 구역을 우회하세요"}</span>
+      `;
     }
 
     const target = targetId
@@ -6491,6 +7815,26 @@ export class OrbitHook3DScene implements SceneScreen {
         <strong>N₂ 역분사 · 현재 속도 ${speed.toFixed(1)} GU/s · 연료 ${Math.round(nitrogenPercent * 100)}%</strong>
         <span>현재 속도의 반대 방향으로 감속 중입니다. 입력 해제·연료 소진·연속 분사 한계에서 멈춥니다.</span>
       `;
+    } else if (this.electronicWarfareState.inside) {
+      this.hudStatus.innerHTML = `
+        <strong>EW JAMMED · N₂ 자동 충전 정지</strong>
+        <span>갈고리와 N₂ 입력은 정상입니다. 보라색 구역을 벗어나면 충전과 원거리 표식이 즉시 복구됩니다.</span>
+      `;
+    } else if (this.orbitGuardrailState.phase === "rescue") {
+      this.hudStatus.innerHTML = `
+        <strong>EMERGENCY ORBIT RECOVERY · 보호 ${this.orbitGuardrailState.rescueProtectionRemainingSeconds.toFixed(1)}초</strong>
+        <span>HULL 1과 점수 ${ORBIT_RESCUE_SCORE_PENALTY}를 소모해 활동 궤도로 복귀했습니다.</span>
+      `;
+    } else if (this.orbitGuardrailState.phase === "guard") {
+      this.hudStatus.innerHTML = `
+        <strong>ORBIT GUARD · 경계 복귀 중</strong>
+        <span>위험 방향 속도를 제한하고 안전한 접선 속도를 복구합니다. N₂로 더 빠르게 빠져나올 수 있습니다.</span>
+      `;
+    } else if (this.orbitGuardrailState.phase === "assist") {
+      this.hudStatus.innerHTML = `
+        <strong>ORBIT ASSIST · 위험 궤도 완화 중</strong>
+        <span>약한 보정만 적용됩니다. 갈고리 또는 N₂로 활동 띠를 향해 직접 조정하세요.</span>
+      `;
     } else if (
       this.orbitSafety.recoveryPhase === "committed" &&
       this.orbitSafety.actualZone !== "nominal"
@@ -6515,6 +7859,16 @@ export class OrbitHook3DScene implements SceneScreen {
               : "N₂를 직접 쓰거나 바깥 방향 회수 앵커를 찾으세요."
             : "SPACE 또는 오른쪽 N₂ 버튼을 눌러 현재 속도를 줄이세요."
         }</span>
+      `;
+    } else if (debrisWarningRemainingS !== null) {
+      this.hudStatus.innerHTML = `
+        <strong>⚠ 고속 파편 교차 · ${debrisWarningRemainingS.toFixed(1)}초 후 진입</strong>
+        <span>주황 진행선 밖의 먹이 또는 앵커를 한 번 잡아 경로를 바꾸세요.</span>
+      `;
+    } else if (debrisDistance !== null) {
+      this.hudStatus.innerHTML = `
+        <strong>⚠ 고속 파편 통과 중 · ${debrisDistance.toFixed(1)} GU</strong>
+        <span>큰 물리 반동 없이 HULL 1 피해를 줍니다. 진행선으로 돌아가지 마세요.</span>
       `;
     } else if (this.blueprintChoicesByTarget.size > 0) {
       const choices = [...this.blueprintChoicesByTarget].map(
@@ -8268,6 +9622,61 @@ export class OrbitHook3DScene implements SceneScreen {
       0.94,
     );
     flame.isPickable = false;
+
+    return root;
+  }
+
+  private createDebrisVisual(): TransformNode {
+    const root = new TransformNode(
+      "orbit-3d-high-speed-debris",
+      this.scene,
+    );
+    root.rotationQuaternion = Quaternion.Identity();
+    const bodyMaterial = this.createMaterial(
+      "orbit-3d-debris-body-material",
+      "#9d7956",
+      "#ff7a2f",
+    );
+    const core = MeshBuilder.CreatePolyhedron(
+      "orbit-3d-debris-core",
+      {
+        type: 2,
+        size: 1.7,
+      },
+      this.scene,
+    );
+    core.parent = root;
+    core.scaling.set(1.7, 0.72, 2.4);
+    core.rotation.set(0.4, 0.7, 0.2);
+    core.material = bodyMaterial;
+    core.isPickable = false;
+
+    const shardMaterial = this.createMaterial(
+      "orbit-3d-debris-shard-material",
+      "#c9a06f",
+      "#ff9d42",
+      0.96,
+    );
+    [
+      { x: 1.7, y: 0.45, z: -0.2, scale: 0.75 },
+      { x: -1.45, y: -0.35, z: 0.55, scale: 0.58 },
+    ].forEach((part, index) => {
+      const shard = MeshBuilder.CreateBox(
+        `orbit-3d-debris-shard-${index}`,
+        { size: 1 },
+        this.scene,
+      );
+      shard.parent = root;
+      shard.position.set(part.x, part.y, part.z);
+      shard.scaling.set(
+        part.scale * 1.8,
+        part.scale * 0.22,
+        part.scale,
+      );
+      shard.rotation.set(index * 0.8, 0.45, index * 0.6);
+      shard.material = shardMaterial;
+      shard.isPickable = false;
+    });
 
     return root;
   }

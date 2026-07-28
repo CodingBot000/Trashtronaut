@@ -138,6 +138,68 @@ export {
   type OrbitMissileWarning,
 } from "./OrbitMissileRules";
 export {
+  DEFAULT_ORBIT_GUARDRAIL_TUNING,
+  advanceOrbitGuardrail,
+  createOrbitGuardrailState,
+  type AdvanceOrbitGuardrailResult,
+  type OrbitGuardrailInput,
+  type OrbitGuardrailPhase,
+  type OrbitGuardrailRescue,
+  type OrbitGuardrailState,
+  type OrbitGuardrailTuning,
+} from "./OrbitGuardrailRules";
+export {
+  DEFAULT_ORBIT_DEBRIS_TUNING,
+  advanceOrbitDebrisState,
+  createOrbitDebrisState,
+  type ActiveOrbitDebris,
+  type AdvanceOrbitDebrisInput,
+  type AdvanceOrbitDebrisResult,
+  type OrbitDebrisEvent,
+  type OrbitDebrisKind,
+  type OrbitDebrisPhase,
+  type OrbitDebrisPlayerSample,
+  type OrbitDebrisState,
+  type OrbitDebrisStats,
+  type OrbitDebrisTuning,
+  type OrbitDebrisWarning,
+} from "./OrbitDebrisHazardRules";
+export {
+  orbitDebrisVariantForSequence,
+  orbitThreatCost,
+  resolveOrbitThreatDirector,
+  type OrbitDebrisVariant,
+  type OrbitStageProfileId,
+  type OrbitThreatDirectorInput,
+  type OrbitThreatDirectorSnapshot,
+  type OrbitThreatKind,
+} from "./OrbitThreatDirectorRules";
+export {
+  advanceOrbitTetherDisruption,
+  createOrbitTetherDisruptionState,
+  DEFAULT_ORBIT_TETHER_DISRUPTION_TUNING,
+  type AdvanceOrbitTetherDisruptionInput,
+  type OrbitTetherDisruptionEvent,
+  type OrbitTetherDisruptionPhase,
+  type OrbitTetherDisruptionState,
+  type OrbitTetherDisruptionTuning,
+} from "./OrbitTetherDisruptionRules";
+export {
+  advanceOrbitElectronicWarfare,
+  createOrbitElectronicWarfareState,
+  DEFAULT_ORBIT_ELECTRONIC_WARFARE_TUNING,
+  type OrbitElectronicWarfareEvent,
+  type OrbitElectronicWarfareState,
+  type OrbitElectronicWarfareTuning,
+} from "./OrbitElectronicWarfareRules";
+export {
+  advanceOrbitSafetyTelemetry,
+  createOrbitSafetyTelemetryState,
+  type OrbitReleaseTrace,
+  type OrbitSafetyTelemetrySample,
+  type OrbitSafetyTelemetryState,
+} from "./OrbitSafetyTelemetry";
+export {
   DEFAULT_MILITARY_SATELLITE_TUNING,
   MILITARY_SATELLITE_PARTS,
   advanceMilitarySatelliteState,
