@@ -887,3 +887,13 @@ Original prompt: docs/init/Orbit_Clump_MVP_Development_Plan_BabylonJS_KO.md 문�
   `velocityAlignment: 1`로 일치했고 신규 콘솔·페이지 오류는 없었다.
   전체 39개 테스트 파일·226개 테스트, 타입 검사, 프로덕션 빌드와
   `git diff --check`가 통과했다.
+- 사용자 요청에 따라 N₂ 분사 입력을 놓은 동안 최대 용량의 5%를
+  매초 자동 충전한다. 분사 중에는 충전하지 않고, 빈 탱크도 1초 뒤
+  5%로 복귀하며, 최대 100%에서 넘치지 않는다. HUD의 Δv 표시에
+  `+5%/s`를 추가하고 `render_game_to_text`에 충전 비율과 현재 자동
+  충전 활성 여부를 노출했다.
+- 공식 웹 게임 클라이언트에서 분사 종료 연료 82.58%가 약 1.09초 뒤
+  88.01%로 회복되는 것을 확인했다. 상태 출력은
+  `autoRechargePercentPerSecond: 5`, `autoRechargeActive: true`였고,
+  신규 콘솔·페이지 오류는 없었다. 전체 39개 테스트 파일·229개 테스트,
+  타입 검사, 프로덕션 빌드와 `git diff --check`가 통과했다.

@@ -348,6 +348,75 @@ describe("limited nitrogen retro-burn", () => {
     );
   });
 
+  it("automatically recharges five percent per second while input is released", () => {
+    const burned = advanceNitrogenState(
+      createNitrogenState(RECOVERY),
+      {
+        deltaSeconds: 1,
+        inputHeld: true,
+        eligibility: allowedEligibility,
+        tuning: RECOVERY,
+      },
+    );
+    const recharged = advanceNitrogenState(burned.state, {
+      deltaSeconds: 2,
+      inputHeld: false,
+      eligibility: allowedEligibility,
+      tuning: RECOVERY,
+    });
+
+    expect(burned.state.fuel).toBeCloseTo(70, 10);
+    expect(recharged.state.fuel).toBeCloseTo(80, 10);
+    expect(recharged.state.phase).toBe("idle");
+  });
+
+  it("caps automatic recharge at maximum and revives an empty tank", () => {
+    const capped = advanceNitrogenState(
+      createNitrogenState(RECOVERY, 99),
+      {
+        deltaSeconds: 1,
+        inputHeld: false,
+        eligibility: allowedEligibility,
+        tuning: RECOVERY,
+      },
+    );
+    const revived = advanceNitrogenState(
+      createNitrogenState(RECOVERY, 0),
+      {
+        deltaSeconds: 1,
+        inputHeld: false,
+        eligibility: allowedEligibility,
+        tuning: RECOVERY,
+      },
+    );
+
+    expect(capped.state.fuel).toBe(100);
+    expect(revived.state.fuel).toBeCloseTo(5, 10);
+    expect(revived.state.phase).toBe("idle");
+    expect(revived.state.lastStopReason).toBeNull();
+  });
+
+  it("does not auto-recharge while the retro-burn input is held", () => {
+    const first = advanceNitrogenState(
+      createNitrogenState(RECOVERY),
+      {
+        deltaSeconds: 2.5,
+        inputHeld: true,
+        eligibility: allowedEligibility,
+        tuning: RECOVERY,
+      },
+    );
+    const heldThroughCooldown = advanceNitrogenState(first.state, {
+      deltaSeconds: 0.1,
+      inputHeld: true,
+      eligibility: allowedEligibility,
+      tuning: RECOVERY,
+    });
+
+    expect(first.state.fuel).toBeCloseTo(25, 10);
+    expect(heldThroughCooldown.state.fuel).toBeCloseTo(25, 10);
+  });
+
   it("recovers the measured general-food departure within the easy budget", () => {
     const result = simulateRecovery(157.329, 14.966);
 

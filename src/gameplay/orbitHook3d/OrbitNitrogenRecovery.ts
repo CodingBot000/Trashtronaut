@@ -537,14 +537,33 @@ export const advanceNitrogenState = (
   );
 
   if (!input.inputHeld) {
+    const rechargeFractionPerSecond = requireNonNegativeFinite(
+      input.tuning.autoRechargeFractionPerSecond,
+      "nitrogen autoRechargeFractionPerSecond",
+    );
+    const rechargedFuel = Math.min(
+      state.maxFuel,
+      state.fuel +
+        state.maxFuel * rechargeFractionPerSecond * deltaSeconds,
+    );
+    const recoveredFromEmpty =
+      state.fuel <= RISK_EPSILON && rechargedFuel > RISK_EPSILON;
     const nextState: NitrogenState = {
       ...state,
-      phase: cooledSeconds > 0 ? "cooldown" : state.fuel > 0 ? "idle" : "empty",
+      fuel: rechargedFuel,
+      phase:
+        cooledSeconds > 0
+          ? "cooldown"
+          : rechargedFuel > 0
+            ? "idle"
+            : "empty",
       continuousBurnSeconds: 0,
       cooldownRemainingSeconds: cooledSeconds,
       lastStopReason: previousBurning
         ? "input-release"
-        : state.lastStopReason,
+        : recoveredFromEmpty
+          ? null
+          : state.lastStopReason,
     };
     return {
       state: nextState,

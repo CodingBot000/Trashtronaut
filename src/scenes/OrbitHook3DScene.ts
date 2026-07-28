@@ -2264,6 +2264,10 @@ export class OrbitHook3DScene implements SceneScreen {
           fuel: round(this.nitrogenState.fuel, 2),
           maximum: this.nitrogenState.maxFuel,
           phase: this.nitrogenState.phase,
+          autoRechargePercentPerSecond: round(
+            NITROGEN_RECOVERY.autoRechargeFractionPerSecond * 100,
+            1,
+          ),
           visual: {
             enabled: this.nitrogenPlumeRoot.isEnabled(),
             rule:
@@ -2628,6 +2632,15 @@ export class OrbitHook3DScene implements SceneScreen {
         acceleration: NITROGEN_RECOVERY.acceleration,
         burnRatePerSecond:
           this.effectiveNitrogenTuning().burnRatePerSecond,
+        autoRechargePercentPerSecond: round(
+          this.effectiveNitrogenTuning()
+            .autoRechargeFractionPerSecond * 100,
+          1,
+        ),
+        autoRechargeActive:
+          !this.nitrogenInputHeld() &&
+          this.nitrogenState.phase !== "burning" &&
+          this.nitrogenState.fuel < this.nitrogenState.maxFuel,
         lastEvent: this.lastNitrogenEvent,
       },
       driftSoftlock: {
@@ -6375,7 +6388,9 @@ export class OrbitHook3DScene implements SceneScreen {
     this.nitrogenValue.textContent =
       `${Math.round(nitrogenPercent * 100)}%`;
     this.nitrogenDeltaV.textContent =
-      `Δv ${remainingDeltaV.toFixed(1)} GU/s`;
+      `Δv ${remainingDeltaV.toFixed(1)} GU/s · +${(
+        NITROGEN_RECOVERY.autoRechargeFractionPerSecond * 100
+      ).toFixed(0)}%/s`;
     this.hudNitrogen.classList.toggle(
       "is-burning",
       this.nitrogenState.phase === "burning",

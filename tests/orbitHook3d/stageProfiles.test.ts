@@ -104,6 +104,11 @@ describe("P0.5 3D orbit tuning", () => {
       max: 21,
     });
     expect(nitrogen.burnRatePerSecond).toBe(30);
+    expect(nitrogen.autoRechargeFractionPerSecond).toBe(0.05);
+    expect(nitrogen.autoRechargeFractionRange).toEqual({
+      min: 0.03,
+      max: 0.08,
+    });
   });
 
   it("separates visual, collision, and picking sizes inside their design ranges", () => {

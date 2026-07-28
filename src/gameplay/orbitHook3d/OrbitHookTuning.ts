@@ -60,6 +60,8 @@ export interface NitrogenRecoveryTuning {
   readonly accelerationRange: NumericRange;
   readonly burnRatePerSecond: number;
   readonly burnRateRange: NumericRange;
+  readonly autoRechargeFractionPerSecond: number;
+  readonly autoRechargeFractionRange: NumericRange;
   readonly maximumContinuousBurnSeconds: number;
   readonly maximumContinuousBurnRange: NumericRange;
   readonly reignitionCooldownSeconds: number;
@@ -294,6 +296,8 @@ const NITROGEN_RECOVERY: NitrogenRecoveryTuning = Object.freeze({
   accelerationRange: createNumericRange(15, 21),
   burnRatePerSecond: 30,
   burnRateRange: createNumericRange(25, 35),
+  autoRechargeFractionPerSecond: 0.05,
+  autoRechargeFractionRange: createNumericRange(0.03, 0.08),
   maximumContinuousBurnSeconds: 2.5,
   maximumContinuousBurnRange: createNumericRange(2, 2.8),
   reignitionCooldownSeconds: 0.25,
