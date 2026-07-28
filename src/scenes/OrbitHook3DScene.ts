@@ -91,7 +91,6 @@ import {
   markDriftRescueActivated,
   militarySatelliteAttackModifiers,
   militarySatelliteCurrentPart,
-  militarySatelliteRequiredExcessImpulse,
   militarySatelliteTearProgress,
   installOrbitMilitaryModule,
   nitrogenDeltaVRemaining,
@@ -122,7 +121,6 @@ import {
   type HookForcePair,
   type MilitarySatellitePartRemovedEvent,
   type MilitarySatelliteState,
-  type MilitarySatelliteTuning,
   type OrbitBlueprintUpgradeDefinition,
   type OrbitBody3D,
   type OrbitMaterialAffinityId,
@@ -243,6 +241,15 @@ const DANGER_GRACE_SECONDS = NITROGEN_RECOVERY.dangerGraceSeconds;
 const TAU = Math.PI * 2;
 const DEGREES_TO_RADIANS = Math.PI / 180;
 const ORBIT_SUN_DIRECTION = new Vector3(0.7, 0.22, -0.68).normalize();
+const MILITARY_ORBIT_MANEUVER = Object.freeze({
+  angularSpeedRadiansPerSecond: 2.05,
+  minimumRadius: 16,
+  maximumRadius: 25,
+  radialResponse: 2.4,
+  maximumRadialSpeed: 11,
+  velocityResponse: 7.5,
+  guideRadius: 21,
+});
 
 const CAMERA_DEFAULT = {
   alpha: -1.2,
@@ -582,8 +589,14 @@ const TARGETS: readonly TargetDefinition[] = Object.freeze(
   ].map((recipe) =>
     Object.freeze({
       id: recipe.id,
-      label: recipe.label,
-      shortLabel: recipe.shortLabel,
+      label:
+        recipe.id === MILITARY_SATELLITE_ID
+          ? "붉은 군사위성"
+          : recipe.label,
+      shortLabel:
+        recipe.id === MILITARY_SATELLITE_ID
+          ? "RED BOSS · 360° 선회 분해"
+          : recipe.shortLabel,
       mass: recipe.mass,
       orbitRadius: recipe.radius,
       angleRadians: recipe.angleRadians,
@@ -704,14 +717,18 @@ const targetPrototypePresentation = (
 ) => prototypePresentationFor(definition.visualKind);
 
 const targetBodyColor = (definition: TargetDefinition): string =>
-  definition.special
+  definition.id === MILITARY_SATELLITE_ID
+    ? "#ff3d35"
+    : definition.special
     ? definition.color
     : ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED
     ? targetPrototypePresentation(definition).bodyColor
     : definition.color;
 
 const targetWorldLabel = (definition: TargetDefinition): string =>
-  definition.special
+  definition.id === MILITARY_SATELLITE_ID
+    ? "RED BOSS · 360° 선회 분해"
+    : definition.special
     ? definition.shortLabel
     : ORBIT_TARGET_PROTOTYPE_IDENTIFICATION_ENABLED
     ? targetPrototypePresentation(definition).worldLabel
@@ -784,6 +801,7 @@ export class OrbitHook3DScene implements SceneScreen {
   private readonly sceneryVisuals = new Map<string, TransformNode>();
   private readonly targetOrbitLines: LinesMesh[] = [];
   private readonly playerOrbitLine: LinesMesh;
+  private readonly militaryOrbitGuide: LinesMesh;
   private trajectoryLine: LinesMesh;
   private trailLine: LinesMesh;
   private aimLine: LinesMesh;
@@ -811,6 +829,7 @@ export class OrbitHook3DScene implements SceneScreen {
   private readonly tetherDisruptionPulse: Mesh;
   private readonly ewZoneVisual: Mesh;
   private readonly ewZoneMaterial: StandardMaterial;
+  private readonly ewZoneLabel: Mesh;
   private readonly hudTelemetry: HTMLElement;
   private readonly hudHull: HTMLElement;
   private readonly hudAssembly: HTMLElement;
@@ -959,6 +978,11 @@ export class OrbitHook3DScene implements SceneScreen {
   private militarySatelliteState: MilitarySatelliteState =
     createMilitarySatelliteState();
   private militarySatelliteBadgePulseS = 0;
+  private militaryOrbitDirection: -1 | 1 = 1;
+  private militaryOrbitTargetRadius: number =
+    MILITARY_ORBIT_MANEUVER.guideRadius;
+  private militaryOrbitDeltaRadians = 0;
+  private militaryAwaitingRepress = false;
   private targetRespawnAtS = new Map<string, number>();
   private targetRespawnCount = new Map<string, number>();
   private lastBehaviorRespawnLeadDegrees: number | null = null;
@@ -1202,6 +1226,25 @@ export class OrbitHook3DScene implements SceneScreen {
         this.bodyByIdOrNull(definition.id) !== null,
       );
     }
+    this.militaryOrbitGuide = MeshBuilder.CreateDashedLines(
+      "orbit-3d-military-satellite-dismantle-guide",
+      {
+        points: orbitPoints(
+          MILITARY_ORBIT_MANEUVER.guideRadius,
+          { x: 0, y: 1, z: 0 },
+          96,
+        ),
+        dashSize: 1.5,
+        gapSize: 0.9,
+        dashNb: 48,
+      },
+      this.scene,
+    );
+    this.militaryOrbitGuide.color = color("#ff5a36");
+    this.militaryOrbitGuide.alpha = 0.38;
+    this.militaryOrbitGuide.isPickable = false;
+    this.militaryOrbitGuide.renderingGroupId = 1;
+    this.militaryOrbitGuide.setEnabled(false);
     this.createSceneryVisuals();
 
     const initialPosition = toBabylon(this.playerBody().position);
@@ -1518,6 +1561,13 @@ export class OrbitHook3DScene implements SceneScreen {
     this.ewZoneVisual.renderingGroupId = 1;
     this.ewZoneVisual.isPickable = false;
     this.ewZoneVisual.setEnabled(false);
+    this.ewZoneLabel = this.createLabel(
+      "orbit-3d-electronic-warfare-zone",
+      "전자전 구역 · N₂ 자동충전 차단",
+      "#e3c9ff",
+    );
+    this.ewZoneLabel.renderingGroupId = 2;
+    this.ewZoneLabel.setEnabled(false);
 
     const ui = this.buildUi();
     this.hudTelemetry = ui.telemetry;
@@ -1641,13 +1691,11 @@ export class OrbitHook3DScene implements SceneScreen {
     };
   }
 
-  private effectiveMilitarySatelliteTuning(): MilitarySatelliteTuning {
-    return {
-      ...DEFAULT_MILITARY_SATELLITE_TUNING,
-      requiredExcessImpulse:
-        DEFAULT_MILITARY_SATELLITE_TUNING.requiredExcessImpulse *
-        this.runModifiers().dismantleRequirementMultiplier,
-    };
+  private militaryOrbitAngularSpeed(): number {
+    return (
+      MILITARY_ORBIT_MANEUVER.angularSpeedRadiansPerSecond *
+      this.runModifiers().dismantleOrbitSpeedMultiplier
+    );
   }
 
   private materialAffinityFor(
@@ -1786,7 +1834,7 @@ export class OrbitHook3DScene implements SceneScreen {
     this.lastTransition =
       `military-boss-spawned:${this.bossStageState.activationReason}`;
     this.services.announce(
-      "군사위성 접근. 높은 장력으로 부품 5개를 순서대로 탈취하세요.",
+      "군사위성 접근. 누른 채 360도 선회하면 부품 하나가 분리됩니다. 자동 해제 뒤 손을 떼고 다시 누르세요.",
       { durationMs: 4200, cue: "alert" },
     );
   }
@@ -1975,6 +2023,8 @@ export class OrbitHook3DScene implements SceneScreen {
     deltaSeconds: number,
     nitrogenBurnSeconds: number,
   ): void {
+    const militaryOrbitBefore =
+      this.applyMilitaryOrbitAssist(deltaSeconds);
     const hookForceMultiplier =
       this.boundaryHookForceMultiplier();
     const grappleTargetId = this.simulation.hook?.bodyBId ?? null;
@@ -2027,6 +2077,126 @@ export class OrbitHook3DScene implements SceneScreen {
         PHYSICS,
       );
     }
+    this.updateMilitaryOrbitDelta(militaryOrbitBefore);
+  }
+
+  private applyMilitaryOrbitAssist(
+    deltaSeconds: number,
+  ): PhysicsVector3 | null {
+    const latched =
+      this.pointerHeld &&
+      this.grappleState === "latched" &&
+      this.simulation.hook?.bodyBId === MILITARY_SATELLITE_ID;
+    const satellite = this.bodyByIdOrNull(MILITARY_SATELLITE_ID);
+    if (!latched || satellite === null) {
+      this.militaryOrbitDeltaRadians = 0;
+      return null;
+    }
+
+    const player = this.playerBody();
+    const offset = subtractVector3(
+      player.position,
+      satellite.position,
+    );
+    const distance = magnitudeVector3(offset);
+    if (distance < 1e-6) {
+      this.militaryOrbitDeltaRadians = 0;
+      return null;
+    }
+
+    const normal = this.orbitalNormal(satellite);
+    const radial = normalizeVector3(offset);
+    const positiveTangent = normalizeVector3(
+      crossVector3(normal, radial),
+    );
+    const tangent = scaleVector3(
+      positiveTangent,
+      this.militaryOrbitDirection,
+    );
+    const desiredTangentialSpeed =
+      distance * this.militaryOrbitAngularSpeed();
+    const desiredRadialSpeed = clamp(
+      (this.militaryOrbitTargetRadius - distance) *
+        MILITARY_ORBIT_MANEUVER.radialResponse,
+      -MILITARY_ORBIT_MANEUVER.maximumRadialSpeed,
+      MILITARY_ORBIT_MANEUVER.maximumRadialSpeed,
+    );
+    const desiredRelativeVelocity = addVector3(
+      scaleVector3(tangent, desiredTangentialSpeed),
+      scaleVector3(radial, desiredRadialSpeed),
+    );
+    const currentRelativeVelocity = subtractVector3(
+      player.velocity,
+      satellite.velocity,
+    );
+    const blend =
+      1 -
+      Math.exp(
+        -Math.max(0, deltaSeconds) *
+          MILITARY_ORBIT_MANEUVER.velocityResponse,
+      );
+    const assistedPlayer: OrbitBody3D = {
+      ...player,
+      velocity: addVector3(
+        satellite.velocity,
+        lerpPhysicsVector(
+          currentRelativeVelocity,
+          desiredRelativeVelocity,
+          blend,
+        ),
+      ),
+    };
+    this.simulation = {
+      ...this.simulation,
+      bodies: this.simulation.bodies.map((body) =>
+        body.id === PLAYER_ID ? assistedPlayer : body,
+      ),
+    };
+    return offset;
+  }
+
+  private updateMilitaryOrbitDelta(
+    previousOffset: PhysicsVector3 | null,
+  ): void {
+    if (previousOffset === null) {
+      this.militaryOrbitDeltaRadians = 0;
+      return;
+    }
+    const satellite = this.bodyByIdOrNull(MILITARY_SATELLITE_ID);
+    if (satellite === null) {
+      this.militaryOrbitDeltaRadians = 0;
+      return;
+    }
+    const currentOffset = subtractVector3(
+      this.playerBody().position,
+      satellite.position,
+    );
+    const normal = this.orbitalNormal(satellite);
+    const previousPlanar = subtractVector3(
+      previousOffset,
+      scaleVector3(normal, dotVector3(previousOffset, normal)),
+    );
+    const currentPlanar = subtractVector3(
+      currentOffset,
+      scaleVector3(normal, dotVector3(currentOffset, normal)),
+    );
+    if (
+      magnitudeVector3(previousPlanar) < 1e-6 ||
+      magnitudeVector3(currentPlanar) < 1e-6
+    ) {
+      this.militaryOrbitDeltaRadians = 0;
+      return;
+    }
+    const signedDelta = signedOrbitAngleDelta(
+      previousPlanar,
+      currentPlanar,
+      normal,
+    );
+    this.militaryOrbitDeltaRadians = clamp(
+      signedDelta * this.militaryOrbitDirection,
+      0,
+      Math.PI / 3,
+    );
   }
 
   private boundaryHookForceMultiplier(): number {
@@ -2101,12 +2271,6 @@ export class OrbitHook3DScene implements SceneScreen {
         } else {
           this.currentTension = 0;
         }
-        if (
-          !this.bossStageEnabled ||
-          this.bossStageState.phase === "active"
-        ) {
-          this.advanceMilitarySatellite(stepS, hookForces);
-        }
         this.updateTetherDisruption(stepS);
         this.updateElectronicWarfare(stepS);
         const safetyBeforeStep =
@@ -2117,6 +2281,15 @@ export class OrbitHook3DScene implements SceneScreen {
         );
         const playerBeforeStep = this.playerBody();
         this.stepSimulation(stepS, nitrogenBurnSeconds);
+        if (
+          !this.bossStageEnabled ||
+          this.bossStageState.phase === "active"
+        ) {
+          this.advanceMilitarySatellite(
+            stepS,
+            this.militaryOrbitDeltaRadians,
+          );
+        }
         this.updateEarthDefense(
           stepS,
           playerBeforeStep,
@@ -2218,7 +2391,7 @@ export class OrbitHook3DScene implements SceneScreen {
     );
     const militarySatelliteProgress = militarySatelliteTearProgress(
       this.militarySatelliteState,
-      this.effectiveMilitarySatelliteTuning(),
+      DEFAULT_MILITARY_SATELLITE_TUNING,
     );
     const militaryMissileTuning =
       this.militarySatelliteMissileTuning();
@@ -2744,23 +2917,22 @@ export class OrbitHook3DScene implements SceneScreen {
           this.militarySatelliteState.removedParts,
         currentPart: militarySatellitePart,
         tearProgress: round(militarySatelliteProgress, 4),
-        currentPartExcessImpulse: round(
-          this.militarySatelliteState.currentPartExcessImpulse,
+        orbitProgressRadians: round(
+          this.militarySatelliteState.currentPartOrbitRadians,
           3,
         ),
-        requiredExcessImpulse: round(
-          militarySatelliteRequiredExcessImpulse(
-            this.militarySatelliteState,
-            this.effectiveMilitarySatelliteTuning(),
-          ),
-          3,
+        orbitProgressDegrees: round(
+          militarySatelliteProgress * 360,
+          1,
         ),
-        minimumTension:
-          DEFAULT_MILITARY_SATELLITE_TUNING.minimumTension,
-        tensionQualified:
-          grappleTargetId === MILITARY_SATELLITE_ID &&
-          this.currentTension >
-            DEFAULT_MILITARY_SATELLITE_TUNING.minimumTension,
+        requiredOrbitDegrees: 360,
+        orbitDirection:
+          this.militaryOrbitDirection < 0
+            ? "clockwise"
+            : "counterclockwise",
+        interactionInstruction:
+          "press-and-hold for one 360-degree orbit; automatic release; release and press again",
+        awaitingRepress: this.militaryAwaitingRepress,
         reattachCooldownS: round(
           this.militarySatelliteState.reattachCooldownSeconds,
           3,
@@ -2971,6 +3143,8 @@ export class OrbitHook3DScene implements SceneScreen {
         electronicWarfare: {
           phase: this.electronicWarfareState.phase,
           inside: this.electronicWarfareState.inside,
+          displayLabel:
+            "전자전 구역 · N₂ 자동충전 차단",
           autoRechargePaused:
             this.electronicWarfareState.inside,
           zone:
@@ -3740,6 +3914,12 @@ export class OrbitHook3DScene implements SceneScreen {
     this.militarySatelliteState =
       createMilitarySatelliteState();
     this.militarySatelliteBadgePulseS = 0;
+    this.militaryOrbitDirection = 1;
+    this.militaryOrbitTargetRadius =
+      MILITARY_ORBIT_MANEUVER.guideRadius;
+    this.militaryOrbitDeltaRadians = 0;
+    this.militaryAwaitingRepress = false;
+    this.militaryOrbitGuide.setEnabled(false);
     this.missileVisual.setEnabled(false);
     this.missileWarningLine.setEnabled(false);
     this.missileWarningMarker.setEnabled(false);
@@ -3751,6 +3931,7 @@ export class OrbitHook3DScene implements SceneScreen {
     this.debrisWarningMarker.setEnabled(false);
     this.tetherDisruptionPulse.setEnabled(false);
     this.ewZoneVisual.setEnabled(false);
+    this.ewZoneLabel.setEnabled(false);
     this.missileTrail = Array.from(
       { length: MISSILE_TRAIL_SAMPLE_COUNT },
       () => toBabylon(this.playerBody().position),
@@ -4995,7 +5176,7 @@ export class OrbitHook3DScene implements SceneScreen {
       targetId === MILITARY_SATELLITE_ID &&
       militarySatelliteTearProgress(
         this.militarySatelliteState,
-        this.effectiveMilitarySatelliteTuning(),
+        DEFAULT_MILITARY_SATELLITE_TUNING,
       ) >= 0.72;
     const result = advanceOrbitTetherDisruption(
       this.tetherDisruptionState,
@@ -5196,7 +5377,7 @@ export class OrbitHook3DScene implements SceneScreen {
           MILITARY_SATELLITE_ID &&
         militarySatelliteTearProgress(
           this.militarySatelliteState,
-          this.effectiveMilitarySatelliteTuning(),
+          DEFAULT_MILITARY_SATELLITE_TUNING,
         ) >= 0.72,
       activeThreats,
       activeCost: this.activeThreatCost(),
@@ -5472,7 +5653,7 @@ export class OrbitHook3DScene implements SceneScreen {
 
   private advanceMilitarySatellite(
     deltaS: number,
-    hookForces: HookForcePair | null,
+    orbitAngleDeltaRadians: number,
   ): void {
     const latchedToSatellite =
       this.grappleState === "latched" &&
@@ -5482,11 +5663,11 @@ export class OrbitHook3DScene implements SceneScreen {
       {
         deltaSeconds: deltaS,
         latchedToSatellite,
-        tension: latchedToSatellite
-          ? (hookForces === null ? 0 : this.currentTension)
+        orbitAngleDeltaRadians: latchedToSatellite
+          ? orbitAngleDeltaRadians
           : 0,
       },
-      this.effectiveMilitarySatelliteTuning(),
+      DEFAULT_MILITARY_SATELLITE_TUNING,
     );
     this.militarySatelliteState = result.state;
     if (result.shouldReleaseHook && latchedToSatellite) {
@@ -5527,12 +5708,13 @@ export class OrbitHook3DScene implements SceneScreen {
     this.lastTransition =
       `military-part-removed:${event.part.id}:${event.removedParts}/` +
       `${DEFAULT_MILITARY_SATELLITE_TUNING.totalParts}`;
+    this.militaryAwaitingRepress = !event.captured;
     this.services.audio.playCue(event.captured ? "collect" : "event");
     this.services.toast(
       event.captured
         ? `중앙 코어 탈취 · ${event.removedParts}/${DEFAULT_MILITARY_SATELLITE_TUNING.totalParts} · 궤도 방위망 정지`
-        : `${event.part.message} · ${event.removedParts}/${DEFAULT_MILITARY_SATELLITE_TUNING.totalParts}`,
-      event.captured ? 3200 : 2200,
+        : `${event.part.message} · ${event.removedParts}/${DEFAULT_MILITARY_SATELLITE_TUNING.totalParts} · 손을 떼고 다시 눌러 다음 부품`,
+      event.captured ? 3200 : 3600,
     );
 
     if (!event.captured) return;
@@ -5771,6 +5953,7 @@ export class OrbitHook3DScene implements SceneScreen {
         );
         return;
       }
+      this.militaryAwaitingRepress = false;
     }
     const player = this.playerBody();
     const target = this.bodyByIdOrNull(selected);
@@ -5860,6 +6043,33 @@ export class OrbitHook3DScene implements SceneScreen {
         : {}),
     });
     this.grappleState = "latched";
+    if (this.pendingTargetId === MILITARY_SATELLITE_ID) {
+      const relativeOffset = subtractVector3(
+        player.position,
+        target.position,
+      );
+      const radial = normalizeVector3(relativeOffset);
+      const positiveTangent = normalizeVector3(
+        crossVector3(this.orbitalNormal(target), radial),
+      );
+      const relativeVelocity = subtractVector3(
+        player.velocity,
+        target.velocity,
+      );
+      this.militaryOrbitDirection =
+        dotVector3(relativeVelocity, positiveTangent) < 0 ? -1 : 1;
+      this.militaryOrbitTargetRadius = clamp(
+        distance * 0.78,
+        MILITARY_ORBIT_MANEUVER.minimumRadius,
+        MILITARY_ORBIT_MANEUVER.maximumRadius,
+      );
+      this.militaryOrbitDeltaRadians = 0;
+      this.militaryAwaitingRepress = false;
+      this.services.toast(
+        "누른 채 유지 · 군사위성 주위를 360° 돌면 부품이 분리됩니다.",
+        3000,
+      );
+    }
     this.lastTransition = `hook-latched:${this.pendingTargetId}`;
     this.tetherDurationS = 0;
     this.accumulatedHookImpulse = 0;
@@ -5906,6 +6116,9 @@ export class OrbitHook3DScene implements SceneScreen {
     this.hookFlightElapsedS = 0;
     this.hookFlightDurationS = 0;
     this.currentTension = 0;
+    if (targetId === MILITARY_SATELLITE_ID) {
+      this.militaryOrbitDeltaRadians = 0;
+    }
     this.services.audio.setThruster(false);
     this.hookHead.setEnabled(false);
     this.ropeTube.setEnabled(false);
@@ -6109,6 +6322,7 @@ export class OrbitHook3DScene implements SceneScreen {
     this.updateVelocityIndicator();
     this.updateNitrogenVisual();
     this.spinTargets(deltaS);
+    this.updateMilitaryOrbitGuide(deltaS);
     this.updateSceneryVisuals(deltaS);
     this.updateMissileVisuals();
     this.updateDebrisVisuals();
@@ -6333,6 +6547,39 @@ export class OrbitHook3DScene implements SceneScreen {
       visual.rotation.y += deltaS * (0.18 + index * 0.06);
       visual.rotation.z += deltaS * 0.12 * direction;
     });
+  }
+
+  private updateMilitaryOrbitGuide(deltaS: number): void {
+    const satellite = this.bodyByIdOrNull(MILITARY_SATELLITE_ID);
+    if (
+      satellite === null ||
+      this.militarySatelliteState.captured
+    ) {
+      this.militaryOrbitGuide.setEnabled(false);
+      return;
+    }
+    const latched =
+      this.grappleState === "latched" &&
+      this.simulation.hook?.bodyBId === MILITARY_SATELLITE_ID;
+    this.militaryOrbitGuide.position.copyFrom(
+      toBabylon(satellite.position),
+    );
+    const targetScale = latched
+      ? this.militaryOrbitTargetRadius /
+        MILITARY_ORBIT_MANEUVER.guideRadius
+      : 1;
+    const pulse =
+      latched
+        ? 1 + Math.sin(this.visualElapsedS * 12) * 0.035
+        : 1;
+    this.militaryOrbitGuide.scaling.setAll(targetScale * pulse);
+    this.militaryOrbitGuide.rotation.y +=
+      Math.max(0, deltaS) *
+      (latched ? 2.4 * this.militaryOrbitDirection : 0.35);
+    this.militaryOrbitGuide.rotation.z =
+      Math.sin(this.visualElapsedS * 1.8) * (latched ? 0.08 : 0.03);
+    this.militaryOrbitGuide.alpha = latched ? 0.92 : 0.42;
+    this.militaryOrbitGuide.setEnabled(true);
   }
 
   private visibleBehaviorTargetCount(): number {
@@ -6837,15 +7084,12 @@ export class OrbitHook3DScene implements SceneScreen {
     );
     const progress = militarySatelliteTearProgress(
       this.militarySatelliteState,
-      this.effectiveMilitarySatelliteTuning(),
+      DEFAULT_MILITARY_SATELLITE_TUNING,
     );
     const latched =
       this.grappleState === "latched" &&
       this.simulation.hook?.bodyBId === MILITARY_SATELLITE_ID;
-    const straining =
-      latched &&
-      this.currentTension >
-        DEFAULT_MILITARY_SATELLITE_TUNING.minimumTension;
+    const straining = latched;
     const label =
       this.militarySatelliteBadge.querySelector<HTMLElement>("span");
     const arrow =
@@ -6854,8 +7098,10 @@ export class OrbitHook3DScene implements SceneScreen {
       label.textContent = this.militarySatelliteState.captured
         ? "탈취 완료"
         : latched
-          ? (currentPart?.label ?? "군사위성")
-          : "군사위성";
+          ? `360° 선회 · ${Math.round(progress * 360)}°`
+          : this.militaryAwaitingRepress
+            ? "손 떼고 다시 누르기"
+            : "군사위성 · 붉은 보스";
     }
     this.militarySatelliteBadgeCount.textContent =
       `${removedParts}/${totalParts}`;
@@ -6963,7 +7209,7 @@ export class OrbitHook3DScene implements SceneScreen {
       "aria-label",
       this.militarySatelliteState.captured
         ? `군사위성 부품 ${removedParts}/${totalParts}, 탈취 완료`
-        : `군사위성 뜯은 부품 ${removedParts}/${totalParts}, ${currentPart?.label ?? "현재 부품"} 진행도 ${Math.round(progress * 100)}퍼센트`,
+        : `붉은 군사위성, 뜯은 부품 ${removedParts}/${totalParts}, ${currentPart?.label ?? "현재 부품"} 360도 선회 진행 ${Math.round(progress * 360)}도`,
     );
     this.militarySatelliteBadge.hidden = false;
   }
@@ -7235,8 +7481,41 @@ export class OrbitHook3DScene implements SceneScreen {
       this.ewZoneMaterial.alpha =
         ew.phase === "warning" ? 0.08 : ew.inside ? 0.2 : 0.13;
       this.ewZoneVisual.setEnabled(true);
+      const camera = this.activeCamera();
+      const zonePosition = toBabylon(ew.zone.center);
+      const projection = this.projectToScreen(ew.zone.center);
+      const labelWorldHeight = computePrototypeLabelWorldHeight({
+        distanceFromCamera: Vector3.Distance(
+          camera.position,
+          zonePosition,
+        ),
+        verticalFovRadians: camera.fov,
+        viewportHeightPixels: Math.max(
+          1,
+          this.canvas.getBoundingClientRect().height,
+        ),
+        targetPixelHeight: 72,
+        minimumWorldHeight: 1.2,
+        maximumWorldHeight: 12,
+      });
+      this.ewZoneLabel.scaling.setAll(labelWorldHeight);
+      this.ewZoneLabel.position.copyFrom(
+        zonePosition.add(
+          camera
+            .getDirection(Vector3.Up())
+            .normalize()
+            .scale(
+              this.electronicWarfareTuning.zoneRadius +
+                labelWorldHeight * 0.85,
+            ),
+        ),
+      );
+      this.ewZoneLabel.setEnabled(
+        projection.visible && !projection.occluded,
+      );
     } else {
       this.ewZoneVisual.setEnabled(false);
+      this.ewZoneLabel.setEnabled(false);
     }
   }
 
@@ -7578,7 +7857,7 @@ export class OrbitHook3DScene implements SceneScreen {
       `${this.runProgression.pendingBlueprintChoices}:${this.runProgression.installedMilitaryModules.join(",")}:` +
       `${this.missileInterceptorCooldownS.toFixed(1)}:` +
       `${Object.values(this.runProgression.upgradeRanks).join(",")}:${this.bossStageState.phase}:` +
-      `${this.militarySatelliteState.removedParts}:${this.militarySatelliteState.currentPartExcessImpulse.toFixed(2)}:` +
+      `${this.militarySatelliteState.removedParts}:${this.militarySatelliteState.currentPartOrbitRadians.toFixed(3)}:` +
       `${this.militarySatelliteState.reattachCooldownSeconds.toFixed(2)}:${this.militarySatelliteState.captured}:` +
       `${this.driftSoftlockState.stage}:${this.driftSoftlockState.strandedSeconds.toFixed(2)}:` +
       `${this.driftGuidanceTargetId ?? "no-drift-guidance"}`;
@@ -7670,6 +7949,8 @@ export class OrbitHook3DScene implements SceneScreen {
       <div><span>SPEED</span><b>${speed.toFixed(1)} GU/s</b></div>
     `;
     this.hudHull.innerHTML = `
+      <span class="orbit-hook-stage-profile is-${this.stageProfile.id}">${this.stageProfile.displayName} STAGE</span>
+      <i aria-hidden="true">·</i>
       <span>HULL</span>
       <b>${hullReadout}</b>
       <small>${this.durability.current}/${this.durability.maximum}</small>
@@ -7680,7 +7961,7 @@ export class OrbitHook3DScene implements SceneScreen {
     );
     this.hudHull.setAttribute(
       "aria-label",
-      `선체 내구도 ${this.durability.current}/${this.durability.maximum}`,
+      `${this.stageProfile.displayName} 스테이지, 선체 내구도 ${this.durability.current}/${this.durability.maximum}`,
     );
     const assemblyRequirement = orbitAssemblyRequirement(
       this.runProgression.assemblyLevel,
@@ -7914,7 +8195,7 @@ export class OrbitHook3DScene implements SceneScreen {
     );
     const militarySatelliteProgress = militarySatelliteTearProgress(
       this.militarySatelliteState,
-      this.effectiveMilitarySatelliteTuning(),
+      DEFAULT_MILITARY_SATELLITE_TUNING,
     );
     const recoveryAnchorDefinition = this.recoveryAnchorId
       ? TARGET_BY_ID.get(this.recoveryAnchorId)
@@ -8009,17 +8290,27 @@ export class OrbitHook3DScene implements SceneScreen {
         <span>자홍색 신호 캡슐을 당겨 지금 보스를 호출하거나 ${Math.max(0, this.bossStageState.autoSpawnAtSeconds - elapsed).toFixed(0)}초까지 준비하세요.</span>
       `;
     } else if (militarySatelliteLatched) {
-      const tensionQualified =
-        this.currentTension >
-        DEFAULT_MILITARY_SATELLITE_TUNING.minimumTension;
       this.hudStatus.innerHTML = `
-        <strong>군사위성 ${militarySatellitePart?.label ?? "코어"} · 뜯기 ${(militarySatelliteProgress * 100).toFixed(0)}% · 장력 ${this.currentTension.toFixed(0)}</strong>
-        <span>${
-          tensionQualified
-            ? "장력 유지 중 · 부품이 뜯기면 갈고리가 자동 해제됩니다."
-            : `장력 ${DEFAULT_MILITARY_SATELLITE_TUNING.minimumTension} 초과가 필요합니다. 충돌 전에 더 강하게 휘세요.`
-        }</span>
+        <strong>360° 뜯기 기동 · ${militarySatellitePart?.label ?? "코어"} · ${(militarySatelliteProgress * 360).toFixed(0)}° / 360°</strong>
+        <span>계속 누르고 있으세요. 한 바퀴 뒤 자동 해제되면 손을 떼고 다시 눌러 다음 부품을 뜯습니다.</span>
       `;
+    } else if (this.militaryAwaitingRepress) {
+      const cooldown =
+        this.militarySatelliteState.reattachCooldownSeconds;
+      this.hudStatus.innerHTML = this.pointerHeld
+        ? `
+          <strong>부품 분리 완료 · 버튼에서 손을 떼세요</strong>
+          <span>갈고리가 자동 해제됐습니다. 손을 뗀 다음 붉은 군사위성을 다시 누르세요.</span>
+        `
+        : cooldown > 0
+          ? `
+            <strong>다음 부품 준비 · ${cooldown.toFixed(1)}초</strong>
+            <span>재동기화가 끝나면 붉은 군사위성을 다시 눌러 360° 선회하세요.</span>
+          `
+          : `
+            <strong>다시 누르기 · 다음 부품 ${this.militarySatelliteState.removedParts + 1}/5</strong>
+            <span>붉은 군사위성을 눌러 갈고리를 다시 걸고, 누른 채 한 바퀴 도세요.</span>
+          `;
     } else if (warningRemainingS !== null) {
       this.hudStatus.innerHTML = `
         <strong>⚠ 지구 방위군 조준 · 발사 ${warningRemainingS.toFixed(1)}초</strong>
@@ -8069,7 +8360,7 @@ export class OrbitHook3DScene implements SceneScreen {
     } else if (this.phase === "ready") {
       this.hudStatus.innerHTML = `
         <strong>${this.bossStageEnabled ? "일반 오브젝트로 조립 레벨을 올리세요" : `청록 먹이를 스치거나 당겨 자원 ${this.collectionGoal}개를 모으세요`}</strong>
-        <span>${this.bossStageEnabled ? "레벨업마다 청사진 캡슐 2개 중 하나를 선택하고, 군사위성 코어 5/5를 탈취하면 클리어입니다." : "대형 군사위성은 높은 장력으로 부품 5개를 뜯어 탈취할 수 있습니다."}</span>
+        <span>${this.bossStageEnabled ? "붉은 군사위성을 누른 채 360° 선회 → 자동 해제 → 손을 떼고 다시 누르기를 5회 반복하면 클리어입니다." : "붉은 군사위성은 누른 채 360° 선회해 부품을 순서대로 뜯습니다."}</span>
       `;
     } else if (this.grappleState === "flying") {
       const blueprint = targetId
@@ -8528,12 +8819,13 @@ export class OrbitHook3DScene implements SceneScreen {
       <section class="orbit-hook-legend">
         <span><i class="orbit-hook-dot is-food"></i>청록 원 · 먹이 · 접촉 또는 끝까지 감기</span>
         <span><i class="orbit-hook-dot is-anchor"></i>황색 마름모 · 금지 앵커</span>
+        <span><i class="orbit-hook-dot is-military"></i>붉은 위성 · 누른 채 360° → 다시 누르기</span>
         <span><i class="orbit-hook-dot is-blueprint"></i>보라 캡슐 · 청사진 1개 선택</span>
         <span><i class="orbit-hook-dot is-near"></i>흐린 테두리 · 곧 사거리 진입</span>
       </section>
       <div class="orbit-hook-tutorial" data-tutorial>
         <strong>일반 오브젝트로 조립 레벨을 올리세요</strong>
-        <span>보라 청사진 2개 중 하나를 갈고리로 선택 · 군사위성 코어 5/5가 클리어</span>
+        <span>붉은 군사위성: 누른 채 한 바퀴 → 자동 해제 → 손 떼고 다시 누르기 · 5/5 클리어</span>
       </div>
       <div class="orbit-hook-reticle" data-reticle aria-hidden="true">
         <i></i><span>3D LOCK</span>
@@ -9996,7 +10288,11 @@ export class OrbitHook3DScene implements SceneScreen {
   ): TransformNode {
     const root = new TransformNode(`${definition.id}-visual`, this.scene);
     const dimensions = targetDimensions(definition);
-    const bodyColor = targetBodyColor(definition);
+    const isMilitarySatellite =
+      definition.id === MILITARY_SATELLITE_ID;
+    const bodyColor = isMilitarySatellite
+      ? "#a82132"
+      : targetBodyColor(definition);
     const sourceDiameter =
       definition.visualKind === "scrap"
         ? 20
@@ -10010,7 +10306,7 @@ export class OrbitHook3DScene implements SceneScreen {
     const material = this.createMaterial(
       `${definition.id}-material`,
       bodyColor,
-      bodyColor,
+      isMilitarySatellite ? "#ff3d35" : bodyColor,
     );
 
     if (definition.visualKind === "scrap") {
@@ -10099,8 +10395,8 @@ export class OrbitHook3DScene implements SceneScreen {
       core.isPickable = false;
       const panelMaterial = this.createMaterial(
         `${definition.id}-panel-material`,
-        "#1c3474",
-        "#3458b0",
+        isMilitarySatellite ? "#641326" : "#1c3474",
+        isMilitarySatellite ? "#ff5a36" : "#3458b0",
       );
       [-28, 28].forEach((x, index) => {
         const panel = MeshBuilder.CreateBox(
@@ -10126,10 +10422,34 @@ export class OrbitHook3DScene implements SceneScreen {
       dish.position.y = 12;
       dish.material = this.createMaterial(
         `${definition.id}-dish-material`,
-        "#e6edf0",
-        "#5d6970",
+        isMilitarySatellite ? "#ffb347" : "#e6edf0",
+        isMilitarySatellite ? "#ff3b30" : "#5d6970",
       );
       dish.isPickable = false;
+
+      if (isMilitarySatellite) {
+        const hazardMaterial = this.createMaterial(
+          `${definition.id}-hazard-material`,
+          "#ffcf5a",
+          "#ff4d2e",
+        );
+        [-7, 7].forEach((y, index) => {
+          const hazardBand = MeshBuilder.CreateTorus(
+            `${definition.id}-hazard-band-${index}`,
+            {
+              diameter: 22,
+              thickness: 1.8,
+              tessellation: 28,
+            },
+            this.scene,
+          );
+          hazardBand.parent = root;
+          hazardBand.position.y = y;
+          hazardBand.rotation.x = Math.PI / 2;
+          hazardBand.material = hazardMaterial;
+          hazardBand.isPickable = false;
+        });
+      }
     }
 
     const roleRing = MeshBuilder.CreateTorus(
@@ -10145,9 +10465,17 @@ export class OrbitHook3DScene implements SceneScreen {
     roleRing.rotation.x = Math.PI / 2;
     roleRing.material = this.createMaterial(
       `${definition.id}-role-ring-material`,
-      TARGET_ROLE_COLORS[definition.interaction],
-      TARGET_ROLE_COLORS[definition.interaction],
-      definition.interaction === "food" ? 0.16 : 0.22,
+      isMilitarySatellite
+        ? "#ff5a36"
+        : TARGET_ROLE_COLORS[definition.interaction],
+      isMilitarySatellite
+        ? "#ff3b30"
+        : TARGET_ROLE_COLORS[definition.interaction],
+      isMilitarySatellite
+        ? 0.58
+        : definition.interaction === "food"
+          ? 0.16
+          : 0.22,
     );
     roleRing.isPickable = false;
 

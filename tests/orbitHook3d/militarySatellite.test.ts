@@ -12,90 +12,95 @@ import {
 const advance = (
   state: MilitarySatelliteState,
   deltaSeconds: number,
-  tension: number,
+  orbitAngleDeltaRadians: number,
   latchedToSatellite = true,
 ) =>
   advanceMilitarySatelliteState(state, {
     deltaSeconds,
-    tension,
+    orbitAngleDeltaRadians,
     latchedToSatellite,
   });
 
 const removeCurrentPart = (
   state: MilitarySatelliteState,
 ): MilitarySatelliteState => {
-  const strained = advance(state, 1.2, 32);
-  expect(strained.event?.type).toBe("part-removed");
-  return strained.state;
+  const orbited = advance(
+    state,
+    3,
+    DEFAULT_MILITARY_SATELLITE_TUNING.requiredOrbitRadians,
+  );
+  expect(orbited.event?.type).toBe("part-removed");
+  return orbited.state;
 };
 
 describe("military satellite dismantling", () => {
-  it("ignores slack and below-threshold tension", () => {
+  it("ignores angular travel while detached", () => {
     const initial = createMilitarySatelliteState();
-    const slack = advance(
+    const detached = advance(
       initial,
-      20,
-      DEFAULT_MILITARY_SATELLITE_TUNING.minimumTension,
+      3,
+      DEFAULT_MILITARY_SATELLITE_TUNING.requiredOrbitRadians,
+      false,
     );
-    const detached = advance(initial, 20, 32, false);
 
-    expect(slack.state).toMatchObject({
-      removedParts: 0,
-      currentPartExcessImpulse: 0,
-      sustainedTensionSeconds: 0,
-    });
     expect(detached.state).toMatchObject({
       removedParts: 0,
-      currentPartExcessImpulse: 0,
-      sustainedTensionSeconds: 0,
+      currentPartOrbitRadians: 0,
+      sustainedLatchSeconds: 0,
     });
   });
 
-  it("requires sustained excess tension before progress begins", () => {
+  it("requires a sustained latch before orbit progress begins", () => {
     const initial = createMilitarySatelliteState();
-    const spike = advance(initial, 0.1, 32);
-    const sustained = advance(spike.state, 0.2, 32);
+    const tap = advance(initial, 0.05, 0.4);
+    const sustained = advance(tap.state, 0.1, 0.4);
 
-    expect(spike.state.currentPartExcessImpulse).toBe(0);
-    expect(militarySatelliteTearProgress(spike.state)).toBe(0);
-    expect(sustained.state.currentPartExcessImpulse).toBeCloseTo(1, 8);
+    expect(tap.state.currentPartOrbitRadians).toBe(0);
+    expect(militarySatelliteTearProgress(tap.state)).toBe(0);
+    expect(sustained.state.currentPartOrbitRadians).toBeCloseTo(0.4, 8);
     expect(militarySatelliteTearProgress(sustained.state)).toBeGreaterThan(0);
   });
 
   it("persists current-part progress across releases", () => {
     const initial = createMilitarySatelliteState();
-    const partial = advance(initial, 0.3, 8);
+    const partial = advance(initial, 0.3, Math.PI);
     const released = advance(partial.state, 1, 0, false);
 
-    expect(partial.state.currentPartExcessImpulse).toBeGreaterThan(0);
-    expect(released.state.currentPartExcessImpulse).toBe(
-      partial.state.currentPartExcessImpulse,
+    expect(partial.state.currentPartOrbitRadians).toBeGreaterThan(0);
+    expect(released.state.currentPartOrbitRadians).toBe(
+      partial.state.currentPartOrbitRadians,
     );
-    expect(released.state.sustainedTensionSeconds).toBe(0);
+    expect(released.state.sustainedLatchSeconds).toBe(0);
   });
 
-  it("removes at most one part per latch and requests an automatic release", () => {
-    const result = advance(createMilitarySatelliteState(), 10, 100);
+  it("requires a full 360 degree orbit for each part", () => {
+    const almost = advance(
+      createMilitarySatelliteState(),
+      3,
+      DEFAULT_MILITARY_SATELLITE_TUNING.requiredOrbitRadians - 0.01,
+    );
+    const complete = advance(almost.state, 0.1, 0.01);
 
-    expect(result.event).toMatchObject({
+    expect(almost.event).toBeNull();
+    expect(complete.event).toMatchObject({
       type: "part-removed",
       removedParts: 1,
       remainingParts: 4,
       captured: false,
     });
-    expect(result.state.removedParts).toBe(1);
-    expect(result.state.currentPartExcessImpulse).toBe(0);
-    expect(result.shouldReleaseHook).toBe(true);
+    expect(complete.state.removedParts).toBe(1);
+    expect(complete.state.currentPartOrbitRadians).toBe(0);
+    expect(complete.shouldReleaseHook).toBe(true);
   });
 
   it("blocks progress during the reattach cooldown", () => {
     const removed = removeCurrentPart(createMilitarySatelliteState());
-    const blocked = advance(removed, 0.4, 32);
-    const ready = advance(blocked.state, 0.6, 0, false);
+    const blocked = advance(removed, 0.3, Math.PI);
+    const ready = advance(blocked.state, 0.4, 0, false);
 
     expect(blocked.state.removedParts).toBe(1);
-    expect(blocked.state.currentPartExcessImpulse).toBe(0);
-    expect(blocked.state.reattachCooldownSeconds).toBeCloseTo(0.5, 8);
+    expect(blocked.state.currentPartOrbitRadians).toBe(0);
+    expect(blocked.state.reattachCooldownSeconds).toBeCloseTo(0.35, 8);
     expect(ready.state.reattachCooldownSeconds).toBe(0);
   });
 
@@ -108,10 +113,14 @@ describe("military satellite dismantling", () => {
       index < DEFAULT_MILITARY_SATELLITE_TUNING.totalParts;
       index += 1
     ) {
-      const result = advance(state, 1.2, 32);
+      const result = advance(
+        state,
+        3,
+        DEFAULT_MILITARY_SATELLITE_TUNING.requiredOrbitRadians,
+      );
       expect(result.event).not.toBeNull();
       removedIds.push(result.event?.part.id ?? "");
-      state = advance(result.state, 1, 0, false).state;
+      state = advance(result.state, 0.7, 0, false).state;
     }
 
     expect(removedIds).toEqual([

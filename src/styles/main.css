@@ -880,6 +880,41 @@ button {
   letter-spacing: 0.1em;
 }
 
+.orbit-hook-hull > i {
+  color: rgba(154, 183, 202, 0.58);
+  font-style: normal;
+}
+
+.orbit-hook-hull .orbit-hook-stage-profile {
+  margin-left: -5px;
+  padding: 4px 7px;
+  border: 1px solid rgba(104, 230, 255, 0.38);
+  border-radius: 999px;
+  background: rgba(17, 91, 118, 0.48);
+  color: #b8f4ff;
+  font-size: 9px;
+  letter-spacing: 0.12em;
+  white-space: nowrap;
+}
+
+.orbit-hook-hull .orbit-hook-stage-profile.is-short {
+  border-color: rgba(93, 255, 202, 0.48);
+  background: rgba(9, 84, 65, 0.52);
+  color: #aaffdf;
+}
+
+.orbit-hook-hull .orbit-hook-stage-profile.is-medium {
+  border-color: rgba(255, 209, 102, 0.52);
+  background: rgba(92, 60, 9, 0.54);
+  color: #ffe5a4;
+}
+
+.orbit-hook-hull .orbit-hook-stage-profile.is-long {
+  border-color: rgba(216, 156, 255, 0.56);
+  background: rgba(73, 31, 105, 0.56);
+  color: #edceff;
+}
+
 .orbit-hook-hull b {
   color: #77ecff;
   font-size: 12px;
@@ -1260,6 +1295,15 @@ button {
   transform: rotate(45deg);
 }
 
+.orbit-hook-dot.is-military {
+  border: 1px solid #ffcf5a;
+  background: #ff3d35;
+  color: #ff3d35;
+  box-shadow:
+    0 0 0 2px rgba(255, 61, 53, 0.24),
+    0 0 12px #ff3d35;
+}
+
 .orbit-hook-dot.is-blueprint {
   border-radius: 2px;
   color: #b86cff;
@@ -1464,13 +1508,13 @@ button {
   align-items: center;
   gap: 2px 7px;
   padding: 6px 9px 7px;
-  border: 1px solid rgba(255, 178, 28, 0.82);
+  border: 1px solid rgba(255, 79, 61, 0.9);
   border-radius: 10px;
-  background: rgba(28, 18, 2, 0.9);
+  background: rgba(34, 6, 9, 0.92);
   box-shadow:
     0 0 0 2px rgba(5, 10, 14, 0.7),
-    0 0 18px rgba(255, 156, 23, 0.28);
-  color: #ffe4a3;
+    0 0 18px rgba(255, 61, 53, 0.36);
+  color: #ffd3a3;
   font-family: "SFMono-Regular", Consolas, monospace;
   pointer-events: none;
   transform: translate(-50%, -100%);
@@ -1485,14 +1529,14 @@ button {
   display: none;
   grid-row: 1 / span 2;
   align-self: center;
-  color: #ffc857;
+  color: #ff5a36;
   font-style: normal;
   font-size: 13px;
   transform-origin: center;
 }
 
 .orbit-hook-military-satellite-badge > span {
-  color: #ffca65;
+  color: #ff8a62;
   font-size: 8px;
   font-weight: 800;
   letter-spacing: 0.08em;
@@ -1504,7 +1548,7 @@ button {
   color: #fff5d8;
   font-size: 15px;
   line-height: 1;
-  text-shadow: 0 0 9px rgba(255, 184, 54, 0.7);
+  text-shadow: 0 0 9px rgba(255, 77, 52, 0.78);
 }
 
 .orbit-hook-military-satellite-badge > em {
@@ -1818,9 +1862,14 @@ button {
 
   .orbit-hook-hull {
     top: calc(max(8px, env(safe-area-inset-top)) + 48px);
-    gap: 6px;
+    gap: 5px;
     min-height: 30px;
     padding: 6px 10px;
+  }
+
+  .orbit-hook-hull .orbit-hook-stage-profile {
+    padding: 3px 6px;
+    font-size: 8px;
   }
 
   .orbit-hook-hull b {

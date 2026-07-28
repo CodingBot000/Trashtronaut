@@ -207,7 +207,6 @@ export {
   createMilitarySatelliteState,
   militarySatelliteAttackModifiers,
   militarySatelliteCurrentPart,
-  militarySatelliteRequiredExcessImpulse,
   militarySatelliteTearProgress,
   type AdvanceMilitarySatelliteInput,
   type AdvanceMilitarySatelliteResult,

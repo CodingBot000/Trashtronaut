@@ -46,34 +46,25 @@ export const MILITARY_SATELLITE_PARTS: readonly MilitarySatellitePartDefinition[
 
 export interface MilitarySatelliteTuning {
   readonly totalParts: number;
-  /** Tension at or below this value never contributes to dismantling. */
-  readonly minimumTension: number;
-  /** Prevents a one-frame tension spike from removing a part. */
-  readonly minimumSustainedTensionSeconds: number;
-  /** Caps progress from extreme physics spikes. */
-  readonly maximumEffectiveTension: number;
-  /** Excess-tension impulse required before the armor modifier. */
-  readonly requiredExcessImpulse: number;
-  /** Applied after the second virtual part, outer armor, is removed. */
-  readonly armorRemovedRequirementMultiplier: number;
+  /** One complete assisted orbit is required for every virtual part. */
+  readonly requiredOrbitRadians: number;
+  /** Prevents a tap or hook-flight completion frame from advancing a part. */
+  readonly minimumSustainedLatchSeconds: number;
   readonly reattachCooldownSeconds: number;
 }
 
 export const DEFAULT_MILITARY_SATELLITE_TUNING: MilitarySatelliteTuning =
   Object.freeze({
     totalParts: MILITARY_SATELLITE_PARTS.length,
-    minimumTension: 4,
-    minimumSustainedTensionSeconds: 0.2,
-    maximumEffectiveTension: 14,
-    requiredExcessImpulse: 2.2,
-    armorRemovedRequirementMultiplier: 0.75,
-    reattachCooldownSeconds: 0.9,
+    requiredOrbitRadians: Math.PI * 2,
+    minimumSustainedLatchSeconds: 0.12,
+    reattachCooldownSeconds: 0.65,
   });
 
 export interface MilitarySatelliteState {
   readonly removedParts: number;
-  readonly currentPartExcessImpulse: number;
-  readonly sustainedTensionSeconds: number;
+  readonly currentPartOrbitRadians: number;
+  readonly sustainedLatchSeconds: number;
   readonly reattachCooldownSeconds: number;
   readonly captured: boolean;
   readonly lastRemovedPartId: MilitarySatellitePartId | null;
@@ -82,7 +73,8 @@ export interface MilitarySatelliteState {
 export interface AdvanceMilitarySatelliteInput {
   readonly deltaSeconds: number;
   readonly latchedToSatellite: boolean;
-  readonly tension: number;
+  /** Forward angular travel around the satellite during this frame. */
+  readonly orbitAngleDeltaRadians: number;
 }
 
 export interface MilitarySatellitePartRemovedEvent {
@@ -137,27 +129,13 @@ const validateTuning = (tuning: MilitarySatelliteTuning): void => {
       `totalParts must equal ${MILITARY_SATELLITE_PARTS.length}`,
     );
   }
-  requireFiniteNonNegative(tuning.minimumTension, "minimumTension");
+  requireFinitePositive(
+    tuning.requiredOrbitRadians,
+    "requiredOrbitRadians",
+  );
   requireFiniteNonNegative(
-    tuning.minimumSustainedTensionSeconds,
-    "minimumSustainedTensionSeconds",
-  );
-  requireFinitePositive(
-    tuning.maximumEffectiveTension,
-    "maximumEffectiveTension",
-  );
-  if (tuning.maximumEffectiveTension <= tuning.minimumTension) {
-    throw new Error(
-      "maximumEffectiveTension must exceed minimumTension",
-    );
-  }
-  requireFinitePositive(
-    tuning.requiredExcessImpulse,
-    "requiredExcessImpulse",
-  );
-  requireFinitePositive(
-    tuning.armorRemovedRequirementMultiplier,
-    "armorRemovedRequirementMultiplier",
+    tuning.minimumSustainedLatchSeconds,
+    "minimumSustainedLatchSeconds",
   );
   requireFiniteNonNegative(
     tuning.reattachCooldownSeconds,
@@ -171,8 +149,8 @@ const clamp = (value: number, minimum: number, maximum: number): number =>
 export const createMilitarySatelliteState =
   (): MilitarySatelliteState => ({
     removedParts: 0,
-    currentPartExcessImpulse: 0,
-    sustainedTensionSeconds: 0,
+    currentPartOrbitRadians: 0,
+    sustainedLatchSeconds: 0,
     reattachCooldownSeconds: 0,
     captured: false,
     lastRemovedPartId: null,
@@ -185,20 +163,6 @@ export const militarySatelliteCurrentPart = (
     ? null
     : (MILITARY_SATELLITE_PARTS[state.removedParts] ?? null);
 
-export const militarySatelliteRequiredExcessImpulse = (
-  state: MilitarySatelliteState,
-  tuning: MilitarySatelliteTuning =
-    DEFAULT_MILITARY_SATELLITE_TUNING,
-): number => {
-  validateTuning(tuning);
-  return (
-    tuning.requiredExcessImpulse *
-    (state.removedParts >= 2
-      ? tuning.armorRemovedRequirementMultiplier
-      : 1)
-  );
-};
-
 export const militarySatelliteTearProgress = (
   state: MilitarySatelliteState,
   tuning: MilitarySatelliteTuning =
@@ -207,8 +171,8 @@ export const militarySatelliteTearProgress = (
   state.captured
     ? 1
     : clamp(
-        state.currentPartExcessImpulse /
-          militarySatelliteRequiredExcessImpulse(state, tuning),
+        state.currentPartOrbitRadians /
+          tuning.requiredOrbitRadians,
         0,
         1,
       );
@@ -216,9 +180,9 @@ export const militarySatelliteTearProgress = (
 /**
  * Advances one sequential, virtual military-satellite part.
  *
- * Progress persists when the hook is released. Low or slack tension only
- * resets the continuous high-tension timer. A single call can remove at most
- * one part, even when a large deterministic time step is supplied.
+ * Progress persists when the hook is released. A complete forward orbit
+ * removes one part and requests an automatic release, so the player must
+ * release and press again for the next part.
  */
 export const advanceMilitarySatelliteState = (
   state: MilitarySatelliteState,
@@ -231,7 +195,10 @@ export const advanceMilitarySatelliteState = (
     input.deltaSeconds,
     "deltaSeconds",
   );
-  const tension = requireFiniteNonNegative(input.tension, "tension");
+  const orbitAngleDeltaRadians = requireFiniteNonNegative(
+    input.orbitAngleDeltaRadians,
+    "orbitAngleDeltaRadians",
+  );
   const cooldownSeconds = Math.max(
     0,
     state.reattachCooldownSeconds - deltaSeconds,
@@ -241,7 +208,7 @@ export const advanceMilitarySatelliteState = (
     return {
       state: {
         ...state,
-        sustainedTensionSeconds: 0,
+        sustainedLatchSeconds: 0,
         reattachCooldownSeconds: cooldownSeconds,
       },
       event: null,
@@ -251,13 +218,12 @@ export const advanceMilitarySatelliteState = (
 
   if (
     !input.latchedToSatellite ||
-    cooldownSeconds > 0 ||
-    tension <= tuning.minimumTension
+    cooldownSeconds > 0
   ) {
     return {
       state: {
         ...state,
-        sustainedTensionSeconds: 0,
+        sustainedLatchSeconds: 0,
         reattachCooldownSeconds: cooldownSeconds,
       },
       event: null,
@@ -265,37 +231,24 @@ export const advanceMilitarySatelliteState = (
     };
   }
 
-  const previousSustained = state.sustainedTensionSeconds;
-  const sustainedTensionSeconds = previousSustained + deltaSeconds;
-  const eligibleSeconds =
-    Math.max(
-      0,
-      sustainedTensionSeconds -
-        tuning.minimumSustainedTensionSeconds,
-    ) -
-    Math.max(
-      0,
-      previousSustained - tuning.minimumSustainedTensionSeconds,
-    );
-  const effectiveTension = Math.min(
-    tension,
-    tuning.maximumEffectiveTension,
-  );
-  const currentPartExcessImpulse =
-    state.currentPartExcessImpulse +
-    Math.max(0, effectiveTension - tuning.minimumTension) *
-      eligibleSeconds;
-  const requiredImpulse = militarySatelliteRequiredExcessImpulse(
-    state,
-    tuning,
-  );
+  const sustainedLatchSeconds =
+    state.sustainedLatchSeconds + deltaSeconds;
+  const currentPartOrbitRadians =
+    state.currentPartOrbitRadians +
+    (sustainedLatchSeconds + Number.EPSILON >=
+    tuning.minimumSustainedLatchSeconds
+      ? orbitAngleDeltaRadians
+      : 0);
 
-  if (currentPartExcessImpulse < requiredImpulse) {
+  if (
+    currentPartOrbitRadians + Number.EPSILON <
+    tuning.requiredOrbitRadians
+  ) {
     return {
       state: {
         ...state,
-        currentPartExcessImpulse,
-        sustainedTensionSeconds,
+        currentPartOrbitRadians,
+        sustainedLatchSeconds,
         reattachCooldownSeconds: cooldownSeconds,
       },
       event: null,
@@ -313,8 +266,8 @@ export const advanceMilitarySatelliteState = (
   const captured = removedParts >= tuning.totalParts;
   const nextState: MilitarySatelliteState = {
     removedParts,
-    currentPartExcessImpulse: 0,
-    sustainedTensionSeconds: 0,
+    currentPartOrbitRadians: 0,
+    sustainedLatchSeconds: 0,
     reattachCooldownSeconds: tuning.reattachCooldownSeconds,
     captured,
     lastRemovedPartId: part.id,

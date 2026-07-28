@@ -62,7 +62,7 @@ export const ORBIT_BLUEPRINT_UPGRADES: readonly OrbitBlueprintUpgradeDefinition[
       shortLabel: "TEAR",
       family: "circuit",
       maxRank: 3,
-      description: "군사위성 부품 분리에 필요한 장력이 10% 감소합니다.",
+      description: "군사위성 360° 뜯기 기동 속도가 10% 증가합니다.",
     }),
     Object.freeze({
       id: "dense-sorter",
@@ -137,7 +137,7 @@ export interface OrbitRunUpgradeModifiers {
   readonly hookRangeMultiplier: number;
   readonly hookFlightSpeedMultiplier: number;
   readonly reelSpeedMultiplier: number;
-  readonly dismantleRequirementMultiplier: number;
+  readonly dismantleOrbitSpeedMultiplier: number;
   readonly scoreMultiplier: number;
   readonly flowWindowBonusSeconds: number;
   readonly nitrogenBurnRateMultiplier: number;
@@ -356,10 +356,8 @@ export const orbitRunUpgradeModifiers = (
     hookRangeMultiplier: 1 + rank("longshot-hook") * (4 / 42),
     hookFlightSpeedMultiplier: 1 + rank("swift-launch") * 0.2,
     reelSpeedMultiplier: 1 + rank("traction-reel") * 0.15,
-    dismantleRequirementMultiplier: Math.max(
-      0.65,
-      1 - rank("tension-amplifier") * 0.1,
-    ),
+    dismantleOrbitSpeedMultiplier:
+      1 + rank("tension-amplifier") * 0.1,
     scoreMultiplier: 1 + rank("dense-sorter") * 0.1,
     flowWindowBonusSeconds: rank("flow-stabilizer") * 0.75,
     nitrogenBurnRateMultiplier: Math.max(
