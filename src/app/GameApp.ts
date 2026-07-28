@@ -177,8 +177,14 @@ export class GameApp {
       const now = performance.now();
       const deltaS = Math.min(0.05, Math.max(0, (now - this.lastFrameAt) / 1000));
       this.lastFrameAt = now;
-      this.activeScreen.update(deltaS);
-      this.activeScreen.scene.render();
+      const screen = this.activeScreen;
+      screen.update(deltaS);
+      if (
+        this.activeScreen === screen &&
+        (screen.shouldRenderFrame?.() ?? true)
+      ) {
+        screen.scene.render();
+      }
     });
   }
 
@@ -379,10 +385,17 @@ export class GameApp {
       1,
       Math.min(3600, Math.round(milliseconds / 1000 / stepS)),
     );
+    const screen = this.activeScreen;
     for (let index = 0; index < steps; index += 1) {
-      this.activeScreen.update(stepS);
+      if (this.activeScreen !== screen) break;
+      screen.update(stepS);
     }
-    this.activeScreen.scene.render();
+    if (
+      this.activeScreen === screen &&
+      (screen.shouldRenderFrame?.() ?? true)
+    ) {
+      screen.scene.render();
+    }
     this.lastFrameAt = performance.now();
   }
 

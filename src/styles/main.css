@@ -1686,14 +1686,20 @@ button {
   inset: 0;
   z-index: 8;
   display: grid;
+  contain: paint;
+  isolation: isolate;
   place-items: center;
-  background: rgba(0, 4, 13, 0.68);
-  backdrop-filter: blur(8px);
+  background: rgba(0, 4, 13, 0.9);
   pointer-events: auto;
 }
 
 .orbit-hook-pause[hidden] {
   display: none;
+}
+
+.orbit-hook-pause .modal {
+  position: relative;
+  z-index: 1;
 }
 
 .orbit-hook-pause .modal-actions {

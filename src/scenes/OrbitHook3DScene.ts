@@ -2051,6 +2051,8 @@ export class OrbitHook3DScene implements SceneScreen {
   }
 
   update(deltaS: number): void {
+    if (!this.shouldRenderFrame()) return;
+
     this.earth.update(deltaS);
     this.visualElapsedS += deltaS;
     this.updateMoonScenery();
@@ -2173,10 +2175,20 @@ export class OrbitHook3DScene implements SceneScreen {
       }
     }
 
+    if (!this.shouldRenderFrame()) return;
+
     this.updateFeedbackPulse(deltaS);
     this.updateCamera(deltaS);
     this.syncVisuals(deltaS);
     this.updateHud();
+  }
+
+  shouldRenderFrame(): boolean {
+    return (
+      !this.paused &&
+      this.screenshotLayer.hidden &&
+      (this.phase === "ready" || this.phase === "running")
+    );
   }
 
   renderText(): Record<string, unknown> {
@@ -2372,6 +2384,24 @@ export class OrbitHook3DScene implements SceneScreen {
       mode: "orbit-hook-3d-p1",
       dimension: "3D",
       phase: effectivePhase,
+      framePresentation: {
+        rendering: this.shouldRenderFrame(),
+        frozen:
+          this.paused ||
+          !this.screenshotLayer.hidden ||
+          this.phase === "complete" ||
+          this.phase === "failed" ||
+          this.phase === "crashed",
+        reason: this.paused
+          ? "paused-modal"
+          : !this.screenshotLayer.hidden
+            ? "screenshot-modal"
+            : this.phase === "complete" ||
+                this.phase === "failed" ||
+                this.phase === "crashed"
+              ? "terminal-modal"
+              : "live-scene",
+      },
       coordinateSystem:
         "Earth-centered Babylon space: +Y north/up; initial orbit lies in XZ; every position and velocity is XYZ.",
       timer: {

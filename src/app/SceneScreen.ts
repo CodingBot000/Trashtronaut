@@ -38,6 +38,7 @@ export type Navigate = (
 export interface SceneScreen {
   readonly scene: Scene;
   update(deltaS: number): void;
+  shouldRenderFrame?(): boolean;
   renderText(): Record<string, unknown>;
   dispose(): void;
 }

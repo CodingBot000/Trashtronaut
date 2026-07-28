@@ -362,6 +362,8 @@ export class OrbitHookScene implements SceneScreen {
   }
 
   update(deltaS: number): void {
+    if (!this.shouldRenderFrame()) return;
+
     this.earth.update(deltaS);
     if (this.phase === "running" && !this.paused) {
       const remainingS = Math.max(
@@ -395,8 +397,16 @@ export class OrbitHookScene implements SceneScreen {
         this.finishRun("complete");
       }
     }
+    if (!this.shouldRenderFrame()) return;
     this.syncVisuals(deltaS);
     this.updateHud();
+  }
+
+  shouldRenderFrame(): boolean {
+    return (
+      !this.paused &&
+      (this.phase === "ready" || this.phase === "running")
+    );
   }
 
   renderText(): Record<string, unknown> {
@@ -409,6 +419,19 @@ export class OrbitHookScene implements SceneScreen {
     return {
       mode: "orbit-hook-p0",
       phase: effectivePhase,
+      framePresentation: {
+        rendering: this.shouldRenderFrame(),
+        frozen:
+          this.paused ||
+          this.phase === "complete" ||
+          this.phase === "crashed",
+        reason: this.paused
+          ? "paused-modal"
+          : this.phase === "complete" ||
+              this.phase === "crashed"
+            ? "terminal-modal"
+            : "live-scene",
+      },
       coordinateSystem:
         "Earth-centered XY game units: +X screen right, +Y screen up. Babylon render plane z=-122.",
       timer: {
