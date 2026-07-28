@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_ORBIT_SCENERY_SEED,
   ORBIT_BEHAVIOR_SPAWN_RECIPES,
+  ORBIT_BEHAVIOR_RESPAWN_CORRIDOR,
   ORBIT_DRIFT_RESCUE_RESERVE_RECIPES,
   ORBIT_SCENERY_SLOTS,
   ORBIT_SPAWN_DENSITY_BUDGET,
@@ -9,6 +10,7 @@ import {
   ORBIT_SPAWN_RADIUS_LANES,
   computeOrbitSceneryWorldState,
   createOrbitScenerySlots,
+  orbitBehaviorRespawnLeadRadians,
   orbitRecoveryAnchorOutwardScore,
   orbitSceneryRebaseNeed,
   shouldGuaranteeNitrogenPickup,
@@ -219,20 +221,69 @@ describe("orbit spawn-density behavior recipes", () => {
           : recipe.sector === "approach"
             ? { min: 18, max: 34 }
             : { min: 38, max: 58 };
-      expect(recipe.aheadAngleDegrees).toBeGreaterThanOrEqual(
+      expect(Math.abs(recipe.aheadAngleDegrees)).toBeGreaterThanOrEqual(
         expectedAngleRange.min,
       );
-      expect(recipe.aheadAngleDegrees).toBeLessThanOrEqual(
+      expect(Math.abs(recipe.aheadAngleDegrees)).toBeLessThanOrEqual(
         expectedAngleRange.max,
       );
       expect(recipe.angleRadians).toBeCloseTo(
         recipe.aheadAngleDegrees * (Math.PI / 180),
         12,
       );
-      expect(recipe.respawnAheadRadians).toBe(recipe.angleRadians);
+      expect(recipe.respawnAheadRadians).toBeGreaterThan(
+        Math.abs(recipe.angleRadians),
+      );
+      expect(recipe.respawnAheadRadians).toBeLessThanOrEqual(
+        ORBIT_BEHAVIOR_RESPAWN_CORRIDOR.maximumAheadDegrees *
+          (Math.PI / 180),
+      );
       expect(Object.isFrozen(recipe)).toBe(true);
       expect(Object.isFrozen(recipe.orbitNormal)).toBe(true);
     }
+  });
+
+  it("keeps food ahead and moves collision anchors to the opposite lane", () => {
+    const foods = ORBIT_BEHAVIOR_SPAWN_RECIPES.filter(
+      (recipe) => recipe.interaction === "food",
+    );
+    const anchors = ORBIT_BEHAVIOR_SPAWN_RECIPES.filter(
+      (recipe) => recipe.interaction === "anchor",
+    );
+
+    expect(
+      foods.every((recipe) => recipe.aheadAngleDegrees > 0),
+    ).toBe(true);
+    expect(
+      anchors.every((recipe) => recipe.aheadAngleDegrees < 0),
+    ).toBe(true);
+  });
+
+  it("expands recycled targets into a speed-aware forward corridor", () => {
+    const baseAheadRadians = 23 * (Math.PI / 180);
+    const ordinary = orbitBehaviorRespawnLeadRadians({
+      baseAheadRadians,
+      playerPosition: { x: 145, y: 0, z: 0 },
+      playerVelocity: { x: 0, y: 0, z: 10.123 },
+    });
+    const highSpeed = orbitBehaviorRespawnLeadRadians({
+      baseAheadRadians,
+      playerPosition: { x: 145, y: 0, z: 0 },
+      playerVelocity: { x: 0, y: 0, z: 30 },
+    });
+    const capped = orbitBehaviorRespawnLeadRadians({
+      baseAheadRadians,
+      playerPosition: { x: 145, y: 0, z: 0 },
+      playerVelocity: { x: 0, y: 0, z: 300 },
+    });
+
+    expect(ordinary / (Math.PI / 180)).toBeCloseTo(23, 10);
+    expect(highSpeed).toBeGreaterThan(ordinary);
+    expect(highSpeed / (Math.PI / 180)).toBeCloseTo(53.34, 2);
+    expect(capped / (Math.PI / 180)).toBeCloseTo(
+      ORBIT_BEHAVIOR_RESPAWN_CORRIDOR.maximumAheadDegrees,
+      10,
+    );
   });
 
   it("starts all immediate choices in range and all later sectors outside it", () => {

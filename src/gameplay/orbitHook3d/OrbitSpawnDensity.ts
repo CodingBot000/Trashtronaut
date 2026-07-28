@@ -109,6 +109,12 @@ export interface OrbitNitrogenGuaranteeInput {
   readonly activeNitrogenInHookRange: number;
 }
 
+export interface OrbitBehaviorRespawnLeadInput {
+  readonly baseAheadRadians: number;
+  readonly playerPosition: Vector3;
+  readonly playerVelocity: Vector3;
+}
+
 export interface OrbitVisibleCountBudget {
   readonly min: number;
   readonly target: number;
@@ -173,6 +179,17 @@ export const ORBIT_SPAWN_DENSITY_BUDGET = Object.freeze({
     markerMaximum: 8,
     labelMaximum: 1,
   }),
+});
+
+export const ORBIT_BEHAVIOR_RESPAWN_CORRIDOR = Object.freeze({
+  lookAheadSeconds: 4.5,
+  minimumAheadDegrees: 23,
+  maximumAheadDegrees: 72,
+  sectorOffsetDegrees: Object.freeze({
+    hookable: 18,
+    approach: 14,
+    horizon: 10,
+  } satisfies Readonly<Record<OrbitSpawnSector, number>>),
 });
 
 export const ORBIT_SPAWN_ARCHETYPES: Readonly<
@@ -265,7 +282,7 @@ const BEHAVIOR_SPAWN_BLUEPRINTS: readonly BehaviorSpawnBlueprint[] =
       archetypeId: "satellite",
       sector: "hookable",
       radius: 136,
-      aheadAngleDegrees: 14,
+      aheadAngleDegrees: -14,
       inclinationDegrees: 0,
     },
     {
@@ -315,7 +332,7 @@ const BEHAVIOR_SPAWN_BLUEPRINTS: readonly BehaviorSpawnBlueprint[] =
       archetypeId: "satellite",
       sector: "approach",
       radius: 156,
-      aheadAngleDegrees: 22,
+      aheadAngleDegrees: -22,
       inclinationDegrees: -24,
     },
     {
@@ -347,7 +364,7 @@ const BEHAVIOR_SPAWN_BLUEPRINTS: readonly BehaviorSpawnBlueprint[] =
       archetypeId: "satellite",
       sector: "approach",
       radius: 145,
-      aheadAngleDegrees: 30,
+      aheadAngleDegrees: -30,
       inclinationDegrees: 24,
     },
     {
@@ -371,7 +388,7 @@ const BEHAVIOR_SPAWN_BLUEPRINTS: readonly BehaviorSpawnBlueprint[] =
       archetypeId: "satellite",
       sector: "approach",
       radius: 156,
-      aheadAngleDegrees: 34,
+      aheadAngleDegrees: -34,
       inclinationDegrees: 12,
     },
 
@@ -397,7 +414,7 @@ const BEHAVIOR_SPAWN_BLUEPRINTS: readonly BehaviorSpawnBlueprint[] =
       archetypeId: "satellite",
       sector: "horizon",
       radius: 136,
-      aheadAngleDegrees: 44,
+      aheadAngleDegrees: -44,
       inclinationDegrees: 24,
     },
     {
@@ -429,7 +446,7 @@ const BEHAVIOR_SPAWN_BLUEPRINTS: readonly BehaviorSpawnBlueprint[] =
       archetypeId: "satellite",
       sector: "horizon",
       radius: 145,
-      aheadAngleDegrees: 56,
+      aheadAngleDegrees: -56,
       inclinationDegrees: 12,
     },
     {
@@ -509,6 +526,12 @@ const behaviorRecipeFromBlueprint = (
 ): OrbitBehaviorSpawnRecipe => {
   const archetype = ORBIT_SPAWN_ARCHETYPES[blueprint.archetypeId];
   const angleRadians = blueprint.aheadAngleDegrees * DEGREES_TO_RADIANS;
+  const respawnAheadRadians =
+    (Math.abs(blueprint.aheadAngleDegrees) +
+      ORBIT_BEHAVIOR_RESPAWN_CORRIDOR.sectorOffsetDegrees[
+        blueprint.sector
+      ]) *
+    DEGREES_TO_RADIANS;
   const size = behaviorSizeFor(blueprint, slotIndex);
   return Object.freeze({
     id: blueprint.id,
@@ -530,7 +553,7 @@ const behaviorRecipeFromBlueprint = (
     radius: blueprint.radius,
     aheadAngleDegrees: blueprint.aheadAngleDegrees,
     angleRadians,
-    respawnAheadRadians: angleRadians,
+    respawnAheadRadians,
     inclinationDegrees: blueprint.inclinationDegrees,
     inclinationLabel: `${blueprint.inclinationDegrees >= 0 ? "+" : ""}${blueprint.inclinationDegrees}°`,
     orbitNormal: orbitNormalForInclination(blueprint.inclinationDegrees),
@@ -770,6 +793,60 @@ export const shouldGuaranteeNitrogenPickup = (
     input.playerRadius <= input.activityRadiusMax &&
     input.dangerExposureSeconds <= 0 &&
     input.activeNitrogenInHookRange <= 0
+  );
+};
+
+/**
+ * Keeps recycled behavior targets buffered several seconds ahead of the
+ * player's current angular motion. The fixed recipe lead remains the floor,
+ * while a fast grapple launch can expand the corridor up to 72 degrees.
+ */
+export const orbitBehaviorRespawnLeadRadians = (
+  input: OrbitBehaviorRespawnLeadInput,
+): number => {
+  const values = [
+    input.baseAheadRadians,
+    input.playerPosition.x,
+    input.playerPosition.y,
+    input.playerPosition.z,
+    input.playerVelocity.x,
+    input.playerVelocity.y,
+    input.playerVelocity.z,
+  ];
+  if (values.some((value) => !Number.isFinite(value))) {
+    throw new Error("behavior respawn lead inputs must be finite");
+  }
+  const radiusSquared =
+    input.playerPosition.x * input.playerPosition.x +
+    input.playerPosition.y * input.playerPosition.y +
+    input.playerPosition.z * input.playerPosition.z;
+  const crossX =
+    input.playerPosition.y * input.playerVelocity.z -
+    input.playerPosition.z * input.playerVelocity.y;
+  const crossY =
+    input.playerPosition.z * input.playerVelocity.x -
+    input.playerPosition.x * input.playerVelocity.z;
+  const crossZ =
+    input.playerPosition.x * input.playerVelocity.y -
+    input.playerPosition.y * input.playerVelocity.x;
+  const angularSpeed =
+    radiusSquared <= 1e-9
+      ? 0
+      : Math.hypot(crossX, crossY, crossZ) / radiusSquared;
+  const minimum =
+    ORBIT_BEHAVIOR_RESPAWN_CORRIDOR.minimumAheadDegrees *
+    DEGREES_TO_RADIANS;
+  const maximum =
+    ORBIT_BEHAVIOR_RESPAWN_CORRIDOR.maximumAheadDegrees *
+    DEGREES_TO_RADIANS;
+  return Math.min(
+    maximum,
+    Math.max(
+      minimum,
+      Math.abs(input.baseAheadRadians),
+      angularSpeed *
+        ORBIT_BEHAVIOR_RESPAWN_CORRIDOR.lookAheadSeconds,
+    ),
   );
 };
 

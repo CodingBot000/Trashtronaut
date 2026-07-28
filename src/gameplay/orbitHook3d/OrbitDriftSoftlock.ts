@@ -445,8 +445,8 @@ export const advanceDriftSoftlock = (
   const hasMinimumPlaySet =
     input.reachability.actionableTotal >=
       input.tuning.minimumReachableTargets &&
-    input.reachability.reachableFood >= 1 &&
-    input.reachability.reachableAnchor >= 1;
+    input.reachability.reachableFood >=
+      input.tuning.minimumReachableTargets;
 
   if (
     !input.eligible ||
@@ -585,13 +585,14 @@ export const selectDriftRescueCandidates = (
     )
     .sort(compareCandidate);
   const selected: DriftRescueCandidate[] = [];
-  for (const role of ["food", "anchor"] as const) {
-    const match = eligible.find(
-      (candidate) =>
-        candidate.role === role &&
-        !selected.some(({ id }) => id === candidate.id),
-    );
-    if (match !== undefined) selected.push(match);
+  for (const candidate of eligible) {
+    if (
+      selected.length >= minimumTargets ||
+      candidate.role !== "food"
+    ) {
+      continue;
+    }
+    selected.push(candidate);
   }
   for (const candidate of eligible) {
     if (selected.length >= minimumTargets) break;
@@ -606,7 +607,11 @@ export const driftRescuePlacement = (
   player: OrbitBody3D,
   role: DriftTargetRole,
   physics: OrbitHookPhysicsConfig,
+  laneIndex = 0,
 ): OrbitBody3D => {
+  if (!Number.isInteger(laneIndex) || laneIndex < 0) {
+    throw new Error("laneIndex must be a non-negative integer");
+  }
   const radius = Math.sqrt(magnitudeSquaredVector3(player.position));
   const radialDirection =
     radius <= EPSILON
@@ -633,11 +638,22 @@ export const driftRescuePlacement = (
           angularMomentum,
           1 / angularMomentumMagnitude,
         );
+  const foodLane = laneIndex % 2;
   const angleRadians =
-    (role === "food" ? 13 : 14.5) * (Math.PI / 180);
+    (role === "food"
+      ? foodLane === 0
+        ? 12
+        : 16
+      : -14) *
+    (Math.PI / 180);
   const placementRadius = Math.max(
     physics.earthRadius + 8,
-    radius + (role === "food" ? 3 : -3),
+    radius +
+      (role === "food"
+        ? foodLane === 0
+          ? 10
+          : -10
+        : -10),
   );
   return {
     id: "",

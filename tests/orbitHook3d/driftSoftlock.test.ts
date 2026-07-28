@@ -27,14 +27,15 @@ const PHYSICS = createOrbitHookPhysicsConfig({
 const PLAYER_ID = "player";
 
 const summary = (
-  actionableTotal = 0,
+  reachableFood = 0,
+  reachableAnchor = 0,
 ): DriftReachabilitySummary => ({
   targets: [],
-  reachableNow: actionableTotal,
+  reachableNow: reachableFood + reachableAnchor,
   approachingWithinPrediction: 0,
-  reachableFood: actionableTotal > 0 ? 1 : 0,
-  reachableAnchor: Math.max(0, actionableTotal - 1),
-  actionableTotal,
+  reachableFood,
+  reachableAnchor,
+  actionableTotal: reachableFood + reachableAnchor,
 });
 
 const advance = (
@@ -259,7 +260,7 @@ describe("drift softlock state machine", () => {
     expect(result.action).toBeNull();
   });
 
-  it("requires food and anchor, and repairs a shortage during cooldown", () => {
+  it("requires two food choices and repairs a shortage during cooldown", () => {
     let state = createDriftSoftlockState();
     state = advance(state, 0.35, 0.35).state;
     const rescued = markDriftRescueActivated(state, 0.57, 2);
@@ -298,16 +299,14 @@ describe("drift softlock state machine", () => {
     expect(grappled.state.strandedSeconds).toBe(0);
   });
 
-  it("does not accept two targets of the same role as a complete play set", () => {
+  it("does not accept two anchors as a complete collection play set", () => {
     const result = advanceDriftSoftlock(createDriftSoftlockState(), {
       deltaSeconds: 0.1,
       elapsedSeconds: 0.1,
       eligible: true,
       grappleActive: false,
       reachability: {
-        ...summary(2),
-        reachableFood: 2,
-        reachableAnchor: 0,
+        ...summary(0, 2),
       },
       tuning: DEFAULT_DRIFT_SOFTLOCK_TUNING,
     });
@@ -338,7 +337,7 @@ describe("drift softlock state machine", () => {
 });
 
 describe("drift rescue selection and placement", () => {
-  it("prefers one offscreen food and anchor before reserve targets", () => {
+  it("prefers two foods and does not couple a satellite to each refill", () => {
     const selected = selectDriftRescueCandidates(
       [
         {
@@ -377,6 +376,39 @@ describe("drift rescue selection and placement", () => {
 
     expect(selected.map(({ id }) => id)).toEqual([
       "food-world",
+      "food-reserve",
+    ]);
+  });
+
+  it("falls back to an anchor only when two foods are unavailable", () => {
+    const selected = selectDriftRescueCandidates(
+      [
+        {
+          id: "food-world",
+          role: "food",
+          active: true,
+          reserve: false,
+          visible: false,
+          occluded: false,
+          protected: false,
+          distance: 100,
+        },
+        {
+          id: "anchor-world",
+          role: "anchor",
+          active: true,
+          reserve: false,
+          visible: false,
+          occluded: false,
+          protected: false,
+          distance: 90,
+        },
+      ],
+      false,
+    );
+
+    expect(selected.map(({ id }) => id)).toEqual([
+      "food-world",
       "anchor-world",
     ]);
   });
@@ -410,7 +442,13 @@ describe("drift rescue selection and placement", () => {
       },
       PHYSICS,
     );
-    const food = driftRescuePlacement(player, "food", PHYSICS);
+    const food = driftRescuePlacement(player, "food", PHYSICS, 0);
+    const secondFood = driftRescuePlacement(
+      player,
+      "food",
+      PHYSICS,
+      1,
+    );
     const anchor = driftRescuePlacement(player, "anchor", PHYSICS);
 
     expect(distanceVector3(player.position, food.position))
@@ -421,7 +459,14 @@ describe("drift rescue selection and placement", () => {
       .toBeGreaterThanOrEqual(30);
     expect(distanceVector3(player.position, anchor.position))
       .toBeLessThanOrEqual(42);
+    expect(distanceVector3(player.position, secondFood.position))
+      .toBeGreaterThanOrEqual(30);
+    expect(distanceVector3(player.position, secondFood.position))
+      .toBeLessThanOrEqual(42);
+    expect(distanceVector3(food.position, secondFood.position))
+      .toBeGreaterThan(20);
     expect(food.velocity).not.toEqual(player.velocity);
+    expect(secondFood.velocity).not.toEqual(player.velocity);
     expect(anchor.velocity).not.toEqual(player.velocity);
   });
 });

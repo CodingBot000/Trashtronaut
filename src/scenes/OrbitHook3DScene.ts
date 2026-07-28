@@ -189,7 +189,9 @@ import {
 } from "../gameplay/orbitHook3d/OrbitTargetReadability";
 import {
   computeOrbitSceneryWorldState,
+  orbitBehaviorRespawnLeadRadians,
   orbitRecoveryAnchorOutwardScore,
+  ORBIT_BEHAVIOR_RESPAWN_CORRIDOR,
   ORBIT_BEHAVIOR_SPAWN_RECIPES,
   ORBIT_DRIFT_RESCUE_RESERVE_RECIPES,
   ORBIT_SCENERY_SLOTS,
@@ -557,8 +559,9 @@ const MISSILE_TRAIL_SAMPLE_COUNT = 18;
 const NITROGEN_GUARANTEE_COOLDOWN_SECONDS = 8;
 const RECOVERY_ANCHOR_REBASE_COOLDOWN_SECONDS = 1.25;
 const RECOVERY_ANCHOR_MIN_OUTWARD_SCORE = 0.35;
-const RECOVERY_ANCHOR_AHEAD_RADIANS = 3 * DEGREES_TO_RADIANS;
+const RECOVERY_ANCHOR_AHEAD_RADIANS = -11 * DEGREES_TO_RADIANS;
 const NITROGEN_GUARANTEE_AHEAD_RADIANS = 8 * DEGREES_TO_RADIANS;
+const DRIFT_ANCHOR_ACTIVATION_STAGGER_SECONDS = 0.6;
 const VELOCITY_INDICATOR_LOOK_AHEAD_GU = 12;
 const VELOCITY_INDICATOR_OFFSET_PX = 74;
 const DRIFT_SOFTLOCK = Object.freeze({
@@ -958,6 +961,7 @@ export class OrbitHook3DScene implements SceneScreen {
   private militarySatelliteBadgePulseS = 0;
   private targetRespawnAtS = new Map<string, number>();
   private targetRespawnCount = new Map<string, number>();
+  private lastBehaviorRespawnLeadDegrees: number | null = null;
   private sceneryActiveCount =
     ORBIT_SPAWN_DENSITY_BUDGET.scenery.activeCount;
   private sceneryPhaseOffsets = new Map<string, number>();
@@ -3139,6 +3143,11 @@ export class OrbitHook3DScene implements SceneScreen {
           cooldownS: DRIFT_SOFTLOCK.cooldownSeconds,
           minimumReachable:
             DRIFT_SOFTLOCK.minimumReachableTargets,
+          minimumReachableFood:
+            DRIFT_SOFTLOCK.minimumReachableTargets,
+          anchorCoupledToFood: false,
+          anchorFallbackStaggerS:
+            DRIFT_ANCHOR_ACTIVATION_STAGGER_SECONDS,
         },
       },
       scenery: {
@@ -3222,6 +3231,20 @@ export class OrbitHook3DScene implements SceneScreen {
             )
               ? round(this.lastRecoveryAnchorRebaseAtS, 3)
               : null,
+          },
+          respawnCorridor: {
+            lookAheadS:
+              ORBIT_BEHAVIOR_RESPAWN_CORRIDOR.lookAheadSeconds,
+            minimumAheadDegrees:
+              ORBIT_BEHAVIOR_RESPAWN_CORRIDOR.minimumAheadDegrees,
+            maximumAheadDegrees:
+              ORBIT_BEHAVIOR_RESPAWN_CORRIDOR.maximumAheadDegrees,
+            lastRespawnAheadDegrees:
+              this.lastBehaviorRespawnLeadDegrees === null
+                ? null
+                : round(this.lastBehaviorRespawnLeadDegrees, 2),
+            direction:
+              "current player angular motion; reverses with player motion",
           },
         },
         scenery: {
@@ -3704,6 +3727,7 @@ export class OrbitHook3DScene implements SceneScreen {
     );
     this.targetRespawnAtS.clear();
     this.targetRespawnCount.clear();
+    this.lastBehaviorRespawnLeadDegrees = null;
     this.sceneryActiveCount =
       ORBIT_SPAWN_DENSITY_BUDGET.scenery.activeCount;
     this.sceneryPhaseOffsets.clear();
@@ -4248,6 +4272,7 @@ export class OrbitHook3DScene implements SceneScreen {
   ): void {
     const eligible =
       !higherPriorityRebase &&
+      this.driftPendingOffers.size === 0 &&
       this.orbitSafety.actualZone === "nominal" &&
       this.impactInvulnerabilityS <= 0;
     const result = advanceDriftSoftlock(this.driftSoftlockState, {
@@ -4349,16 +4374,17 @@ export class OrbitHook3DScene implements SceneScreen {
     );
     if (selected.length === 0) return 0;
 
-    const activateAtSeconds =
+    const baseActivateAtSeconds =
       this.simulation.elapsedSeconds +
       DRIFT_SOFTLOCK.telegraphSeconds;
-    for (const candidate of selected) {
+    selected.forEach((candidate, laneIndex) => {
       const definition = TARGET_BY_ID.get(candidate.id);
-      if (definition === undefined) continue;
+      if (definition === undefined) return;
       const placement = driftRescuePlacement(
         player,
         targetReadabilityRole(definition),
         PHYSICS,
+        laneIndex,
       );
       const rebased: OrbitBody3D = {
         ...placement,
@@ -4378,12 +4404,16 @@ export class OrbitHook3DScene implements SceneScreen {
       this.targetRespawnAtS.delete(definition.id);
       this.driftPendingOffers.set(definition.id, {
         targetId: definition.id,
-        activateAtSeconds,
+        activateAtSeconds:
+          baseActivateAtSeconds +
+          (candidate.role === "anchor"
+            ? DRIFT_ANCHOR_ACTIVATION_STAGGER_SECONDS
+            : 0),
         source: definition.reserve ? "reserve" : "rebase",
       });
       this.driftRescueTargetIds.add(definition.id);
       this.setTargetActive(definition.id, false);
-    }
+    });
     this.driftGuidanceTargetId =
       selected[0]?.id ?? this.driftGuidanceTargetId;
     return selected.length;
@@ -4524,14 +4554,28 @@ export class OrbitHook3DScene implements SceneScreen {
       }
 
       const player = this.playerBody();
+      const aheadMagnitude = orbitBehaviorRespawnLeadRadians({
+        baseAheadRadians: definition.respawnAheadRadians,
+        playerPosition: player.position,
+        playerVelocity: player.velocity,
+      });
+      const playerRadial = normalizeVector3(player.position);
+      const targetOrbitTangent = normalizeVector3(
+        crossVector3(definition.orbitNormal, playerRadial),
+      );
+      const directionSign =
+        dotVector3(player.velocity, targetOrbitTangent) < 0 ? -1 : 1;
+      const aheadRadians = aheadMagnitude * directionSign;
       const respawned = createCircularOrbitBody(
         {
           id: definition.id,
           mass: definition.mass,
           radius: definition.orbitRadius,
-          angleRadians: definition.respawnAheadRadians,
+          angleRadians: aheadRadians,
           orbitNormal: definition.orbitNormal,
           radialDirection: player.position,
+          direction:
+            directionSign < 0 ? "clockwise" : "counterclockwise",
         },
         PHYSICS,
       );
@@ -4544,8 +4588,14 @@ export class OrbitHook3DScene implements SceneScreen {
         definition.id,
         (this.targetRespawnCount.get(definition.id) ?? 0) + 1,
       );
+      this.lastBehaviorRespawnLeadDegrees =
+        aheadMagnitude / DEGREES_TO_RADIANS;
       this.setTargetActive(definition.id, true);
-      this.lastTransition = `target-respawned:${definition.id}`;
+      this.lastTransition =
+        `target-respawned-ahead:${definition.id}:${round(
+          this.lastBehaviorRespawnLeadDegrees,
+          1,
+        )}deg`;
     }
   }
 
@@ -5897,8 +5947,8 @@ export class OrbitHook3DScene implements SceneScreen {
       this.phase === "running" &&
       (this.driftReachability.actionableTotal <
         DRIFT_SOFTLOCK.minimumReachableTargets ||
-        this.driftReachability.reachableFood < 1 ||
-        this.driftReachability.reachableAnchor < 1);
+        this.driftReachability.reachableFood <
+          DRIFT_SOFTLOCK.minimumReachableTargets);
     const assistedFreeLook = playSetIncomplete
       ? {
           ...this.freeLook,
