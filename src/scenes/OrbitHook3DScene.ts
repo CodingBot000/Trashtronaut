@@ -544,7 +544,6 @@ const EXTRACTION_UNLOCK_SECONDS: Readonly<
   long: 180,
 });
 const MISSILE_WARNING_SUPPRESS_SECONDS = 1.5;
-const ORBIT_RESCUE_SCORE_PENALTY = 250;
 const ORBIT_RESCUE_PROTECTION_SECONDS = 1.2;
 const MISSILE_INTERCEPT_RANGE_GU = 18;
 const MISSILE_INTERCEPT_COOLDOWN_SECONDS = 20;
@@ -946,7 +945,7 @@ export class OrbitHook3DScene implements SceneScreen {
   private recentThreatEvadeTimes: number[] = [];
   private pendingTelemetryReleaseTargetId: string | null = null;
   private pendingNitrogenConsumed = 0;
-  private pendingRescueHullLost = 0;
+  private pendingOrbitRescueTriggered = false;
   private missileInterceptorCooldownS = 0;
   private militarySatelliteState: MilitarySatelliteState =
     createMilitarySatelliteState();
@@ -3660,7 +3659,7 @@ export class OrbitHook3DScene implements SceneScreen {
     this.recentThreatEvadeTimes = [];
     this.pendingTelemetryReleaseTargetId = null;
     this.pendingNitrogenConsumed = 0;
-    this.pendingRescueHullLost = 0;
+    this.pendingOrbitRescueTriggered = false;
     this.missileInterceptorCooldownS = 0;
     this.militarySatelliteState =
       createMilitarySatelliteState();
@@ -3863,15 +3862,7 @@ export class OrbitHook3DScene implements SceneScreen {
           body.id === PLAYER_ID ? rescuedPlayer : body,
         ),
       };
-      const damage = applyDurabilityDamage(this.durability, 1);
-      this.durability = damage.next;
-      this.pendingRescueHullLost += 1;
-      this.flowMultiplier = 1;
-      this.lastFlowEventAtS = null;
-      this.score = Math.max(
-        0,
-        this.score - ORBIT_RESCUE_SCORE_PENALTY,
-      );
+      this.pendingOrbitRescueTriggered = true;
       this.dangerExposureS = 0;
       this.previousOrbitRisk = null;
       this.impactInvulnerabilityS = Math.max(
@@ -3887,14 +3878,11 @@ export class OrbitHook3DScene implements SceneScreen {
         "#63e8ff",
         result.rescue.position,
       );
-      this.services.audio.playCue("impact");
+      this.services.audio.playCue("comms");
       this.services.toast(
-        `긴급 궤도 복귀 · HULL ${this.durability.current}/${this.durability.maximum} · SCORE -${ORBIT_RESCUE_SCORE_PENALTY}`,
-        3000,
+        "자동 궤도 복귀 · 비용 없음",
+        2200,
       );
-      if (damage.becameDestroyed) {
-        this.finishRun("crashed");
-      }
       return;
     }
 
@@ -4181,7 +4169,8 @@ export class OrbitHook3DScene implements SceneScreen {
       if (
         (projection.visible && !projection.occluded) ||
         this.visibleTargetMarkerIds.has(definition.id) ||
-        this.driftGuidanceTargetId === definition.id
+        this.driftGuidanceTargetId === definition.id ||
+        this.driftRescueTargetIds.has(definition.id)
       ) {
         communicatedTargetIds.add(definition.id);
       }
@@ -4217,7 +4206,6 @@ export class OrbitHook3DScene implements SceneScreen {
     const eligible =
       !higherPriorityRebase &&
       this.orbitSafety.actualZone === "nominal" &&
-      this.orbitSafety.forecast === "safe" &&
       this.impactInvulnerabilityS <= 0;
     const result = advanceDriftSoftlock(this.driftSoftlockState, {
       deltaSeconds,
@@ -4261,9 +4249,7 @@ export class OrbitHook3DScene implements SceneScreen {
       result.action === "schedule-rebase" ||
       result.action === "schedule-hard-rescue"
     ) {
-      const hardFallback =
-        result.action === "schedule-hard-rescue";
-      const scheduled = this.scheduleDriftRescueOffers(hardFallback);
+      const scheduled = this.scheduleDriftRescueOffers(true);
       this.lastDriftRescueAction =
         `${result.action}:${scheduled}`;
       if (scheduled > 0) {
@@ -5027,7 +5013,7 @@ export class OrbitHook3DScene implements SceneScreen {
           radius >= TUNING.orbit.activityRadius.min &&
           radius <= TUNING.orbit.activityRadius.max,
         nitrogenConsumed: this.pendingNitrogenConsumed,
-        rescueHullLost: this.pendingRescueHullLost,
+        rescueTriggered: this.pendingOrbitRescueTriggered,
         release:
           this.pendingTelemetryReleaseTargetId === null
             ? undefined
@@ -5038,7 +5024,7 @@ export class OrbitHook3DScene implements SceneScreen {
       },
     );
     this.pendingNitrogenConsumed = 0;
-    this.pendingRescueHullLost = 0;
+    this.pendingOrbitRescueTriggered = false;
     this.pendingTelemetryReleaseTargetId = null;
   }
 
@@ -5864,11 +5850,23 @@ export class OrbitHook3DScene implements SceneScreen {
     const speedRatio =
       magnitudeVector3(player.velocity) / TUNING.orbit.circularSpeed;
     const speedFovOffsetDegrees = clamp((speedRatio - 1) * 12, 0, 6);
+    const playSetIncomplete =
+      this.phase === "running" &&
+      (this.driftReachability.actionableTotal <
+        DRIFT_SOFTLOCK.minimumReachableTargets ||
+        this.driftReachability.reachableFood < 1 ||
+        this.driftReachability.reachableAnchor < 1);
+    const assistedFreeLook = playSetIncomplete
+      ? {
+          ...this.freeLook,
+          zoomScale: Math.min(2.2, this.freeLook.zoomScale * 1.12),
+        }
+      : this.freeLook;
     const desired = computeOrbitCameraPose({
       mode: this.cameraMode,
       playerPosition: player.position,
       frame: this.cameraFrame,
-      freeLook: this.freeLook,
+      freeLook: assistedFreeLook,
       ...chaseBaseLook(this.cameraMode),
       speedFovOffsetDegrees,
     });
@@ -7823,7 +7821,7 @@ export class OrbitHook3DScene implements SceneScreen {
     } else if (this.orbitGuardrailState.phase === "rescue") {
       this.hudStatus.innerHTML = `
         <strong>EMERGENCY ORBIT RECOVERY · 보호 ${this.orbitGuardrailState.rescueProtectionRemainingSeconds.toFixed(1)}초</strong>
-        <span>HULL 1과 점수 ${ORBIT_RESCUE_SCORE_PENALTY}를 소모해 활동 궤도로 복귀했습니다.</span>
+        <span>플레이 영역 밖 표류를 막기 위해 활동 궤도로 자동 복귀했습니다. HULL·점수 비용은 없습니다.</span>
       `;
     } else if (this.orbitGuardrailState.phase === "guard") {
       this.hudStatus.innerHTML = `

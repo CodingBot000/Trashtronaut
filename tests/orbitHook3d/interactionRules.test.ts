@@ -224,7 +224,7 @@ describe("orbit body collection", () => {
     expect(collected.bodies).toHaveLength(1);
   });
 
-  it("loses relative launch speed on a damped intake impact", () => {
+  it("keeps most incoming relative speed on a rhythmic intake impact", () => {
     const collector = body("player", 1, [0, 0, 0], [20, 10, 0]);
     const item = body("cargo", 1, [1, 0, 0], [0, 10, 0]);
     const collected = collectOrbitBody(
@@ -237,7 +237,7 @@ describe("orbit body collection", () => {
       },
     );
 
-    expect(collected.bodies[0]?.velocity.x).toBeCloseTo(7.2, 12);
+    expect(collected.bodies[0]?.velocity.x).toBeCloseTo(14.4, 12);
     expect(collected.bodies[0]?.velocity.y).toBeCloseTo(10, 12);
     expect(collected.bodies[0]?.velocity.z).toBeCloseTo(0, 12);
     expect(collected.bodies[0]?.mass).toBe(2);

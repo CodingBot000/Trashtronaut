@@ -66,10 +66,10 @@ describe("P0.5 3D orbit tuning", () => {
       min: 22,
       max: 34,
     });
-    expect(hook.foodImpactRelativeVelocityRetention).toBe(0.2);
+    expect(hook.foodImpactRelativeVelocityRetention).toBe(0.72);
     expect(hook.foodImpactRelativeVelocityRetentionRange).toEqual({
-      min: 0.15,
-      max: 0.35,
+      min: 0.62,
+      max: 0.82,
     });
     expect(hook.stiffness).toBe(4);
     expect(hook.damping).toBe(1.2);

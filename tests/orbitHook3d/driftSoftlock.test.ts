@@ -32,8 +32,8 @@ const summary = (
   targets: [],
   reachableNow: actionableTotal,
   approachingWithinPrediction: 0,
-  reachableFood: actionableTotal,
-  reachableAnchor: 0,
+  reachableFood: actionableTotal > 0 ? 1 : 0,
+  reachableAnchor: Math.max(0, actionableTotal - 1),
   actionableTotal,
 });
 
@@ -227,61 +227,61 @@ describe("drift target reachability", () => {
 });
 
 describe("drift softlock state machine", () => {
-  it("waits, scans, schedules a rebase, then escalates once", () => {
+  it("scans immediately, schedules a rebase, then escalates once", () => {
     let state = createDriftSoftlockState();
-    let result = advance(state, 1.19, 1.19);
+    let result = advance(state, 0.09, 0.09);
     expect(result.state.stage).toBe("idle");
     expect(result.action).toBeNull();
 
     state = result.state;
-    result = advance(state, 0.01, 1.2);
+    result = advance(state, 0.01, 0.1);
     expect(result.state.stage).toBe("scanning");
     expect(result.action).toBe("start-scan");
 
     state = result.state;
-    result = advance(state, 0.3, 1.5);
+    result = advance(state, 0.25, 0.35);
     expect(result.state.stage).toBe("rebase-pending");
     expect(result.state.attemptsThisIncident).toBe(1);
     expect(result.action).toBe("schedule-rebase");
 
     state = result.state;
-    result = advance(state, 0.25, 1.75);
+    result = advance(state, 0.25, 0.6);
     expect(result.state.stage).toBe("rebase-pending");
     expect(result.action).toBeNull();
 
     state = result.state;
-    result = advance(state, 1.75, 3.5);
+    result = advance(state, 0.25, 0.85);
     expect(result.state.attemptsThisIncident).toBe(2);
     expect(result.action).toBe("schedule-hard-rescue");
 
     state = result.state;
-    result = advance(state, 1, 4.5);
+    result = advance(state, 0.25, 1.1);
     expect(result.action).toBeNull();
   });
 
-  it("resets on a reachable target or grapple and enforces cooldown", () => {
+  it("requires food and anchor, and repairs a shortage during cooldown", () => {
     let state = createDriftSoftlockState();
-    state = advance(state, 1.5, 1.5).state;
-    const rescued = markDriftRescueActivated(state, 1.85, 2);
+    state = advance(state, 0.35, 0.35).state;
+    const rescued = markDriftRescueActivated(state, 0.57, 2);
     expect(rescued.stage).toBe("rescue-offer");
     expect(rescued.rebaseCount).toBe(2);
 
-    const available = advance(rescued, 0.25, 2.1, 2);
+    const available = advance(rescued, 0.03, 0.6, 2);
     expect(available.state.stage).toBe("cooldown");
     expect(available.state.strandedSeconds).toBe(0);
 
-    const noTargetsDuringCooldown = advance(
+    const oneTargetDuringCooldown = advance(
       available.state,
+      0.1,
+      0.7,
       1,
-      3.1,
-      0,
     );
-    expect(noTargetsDuringCooldown.state.stage).toBe("cooldown");
-    expect(noTargetsDuringCooldown.action).toBeNull();
+    expect(oneTargetDuringCooldown.state.stage).toBe("scanning");
+    expect(oneTargetDuringCooldown.action).toBe("start-scan");
 
     const grappled = advanceDriftSoftlock(
       {
-        ...noTargetsDuringCooldown.state,
+        ...oneTargetDuringCooldown.state,
         lastRescueAtSeconds: null,
         strandedSeconds: 2,
       },
@@ -296,6 +296,24 @@ describe("drift softlock state machine", () => {
     );
     expect(grappled.state.stage).toBe("idle");
     expect(grappled.state.strandedSeconds).toBe(0);
+  });
+
+  it("does not accept two targets of the same role as a complete play set", () => {
+    const result = advanceDriftSoftlock(createDriftSoftlockState(), {
+      deltaSeconds: 0.1,
+      elapsedSeconds: 0.1,
+      eligible: true,
+      grappleActive: false,
+      reachability: {
+        ...summary(2),
+        reachableFood: 2,
+        reachableAnchor: 0,
+      },
+      tuning: DEFAULT_DRIFT_SOFTLOCK_TUNING,
+    });
+
+    expect(result.state.stage).toBe("scanning");
+    expect(result.action).toBe("start-scan");
   });
 
   it("does not accumulate while orbit recovery owns the situation", () => {

@@ -58,6 +58,7 @@ export const advanceOrbitSafetyTelemetry = (
     readonly insideActivityBand: boolean;
     readonly nitrogenConsumed?: number;
     readonly rescueHullLost?: number;
+    readonly rescueTriggered?: boolean;
     readonly release?: { readonly targetId: string };
   },
 ): OrbitSafetyTelemetryState => {
@@ -135,7 +136,9 @@ export const advanceOrbitSafetyTelemetry = (
       Math.max(0, input.nitrogenConsumed ?? 0),
     rescueCount:
       state.rescueCount +
-      ((input.rescueHullLost ?? 0) > 0 ? 1 : 0),
+      (input.rescueTriggered || (input.rescueHullLost ?? 0) > 0
+        ? 1
+        : 0),
     rescueHullLost:
       state.rescueHullLost + Math.max(0, input.rescueHullLost ?? 0),
     pendingRelease,

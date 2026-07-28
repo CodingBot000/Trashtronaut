@@ -38,6 +38,21 @@ describe("orbit safety telemetry", () => {
     expect(state.rescueHullLost).toBe(1);
   });
 
+  it("counts a cost-free automatic orbit rescue", () => {
+    const state = advanceOrbitSafetyTelemetry(
+      createOrbitSafetyTelemetryState(),
+      {
+        sample: sample(1, 145),
+        forecast: "safe",
+        insideActivityBand: true,
+        rescueTriggered: true,
+      },
+    );
+
+    expect(state.rescueCount).toBe(1);
+    expect(state.rescueHullLost).toBe(0);
+  });
+
   it("captures orbit changes three seconds after release", () => {
     let state = advanceOrbitSafetyTelemetry(
       createOrbitSafetyTelemetryState(),

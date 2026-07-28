@@ -115,11 +115,11 @@ export const DEFAULT_DRIFT_SOFTLOCK_TUNING: DriftSoftlockTuning =
     predictionSeconds: 3,
     predictionSampleSeconds: 0.1,
     hookFlightMaximumSeconds: 0.25,
-    scanAfterSeconds: 1.2,
-    rebaseAfterSeconds: 1.5,
-    hardRescueAfterSeconds: 3.5,
-    telegraphSeconds: 0.35,
-    cooldownSeconds: 8,
+    scanAfterSeconds: 0.1,
+    rebaseAfterSeconds: 0.35,
+    hardRescueAfterSeconds: 0.85,
+    telegraphSeconds: 0.22,
+    cooldownSeconds: 0.75,
     minimumReachableTargets: 2,
   });
 
@@ -442,29 +442,22 @@ export const advanceDriftSoftlock = (
     current.lastRescueAtSeconds !== null &&
     input.elapsedSeconds - current.lastRescueAtSeconds <
       input.tuning.cooldownSeconds;
+  const hasMinimumPlaySet =
+    input.reachability.actionableTotal >=
+      input.tuning.minimumReachableTargets &&
+    input.reachability.reachableFood >= 1 &&
+    input.reachability.reachableAnchor >= 1;
 
   if (
     !input.eligible ||
     input.grappleActive ||
-    input.reachability.actionableTotal > 0
+    hasMinimumPlaySet
   ) {
     return {
       state: {
         ...current,
         strandedSeconds: 0,
         stage: rescueCooldownActive ? "cooldown" : "idle",
-        attemptsThisIncident: 0,
-      },
-      action: null,
-    };
-  }
-
-  if (rescueCooldownActive) {
-    return {
-      state: {
-        ...current,
-        strandedSeconds: 0,
-        stage: "cooldown",
         attemptsThisIncident: 0,
       },
       action: null,
@@ -512,7 +505,8 @@ export const advanceDriftSoftlock = (
         stage: rebasePending ? "rebase-pending" : "scanning",
       },
       action:
-        !rebasePending && current.stage === "idle"
+        !rebasePending &&
+        current.stage !== "scanning"
           ? "start-scan"
           : null,
     };

@@ -37,13 +37,13 @@ export interface OrbitGuardrailTuning {
 
 export const DEFAULT_ORBIT_GUARDRAIL_TUNING: OrbitGuardrailTuning =
   Object.freeze({
-    innerGuardRadius: 108,
-    outerGuardRadius: 240,
+    innerGuardRadius: 120,
+    outerGuardRadius: 190,
     assistMaximumAcceleration: 3,
     guardMaximumAcceleration: 10,
     tangentConvergenceSeconds: 1.6,
     releaseGraceSeconds: 0.35,
-    rescueAfterSeconds: 4.5,
+    rescueAfterSeconds: 0.8,
     rescueProtectionSeconds: 1.2,
     rescueCollisionLookAheadSeconds: 0.45,
     maximumGuardRadialSpeed: 3,
@@ -113,10 +113,18 @@ const normalizedRisk = (
   safety: OrbitSafetySnapshot,
   tuning: OrbitGuardrailTuning,
 ): number => {
-  if (safety.forecast === "safe") return 0;
   if (safety.actualZone === "collision") return 1;
-  if (safety.actualZone !== "nominal") {
+  const innerCorridorExposed =
+    safety.radius < tuning.innerGuardRadius;
+  const outerCorridorExposed =
+    safety.radius > tuning.outerGuardRadius;
+  if (
+    innerCorridorExposed ||
+    outerCorridorExposed ||
+    safety.actualZone !== "nominal"
+  ) {
     const exposedDistance =
+      innerCorridorExposed ||
       safety.actualZone === "inner-exposed"
         ? Math.max(
             0,
@@ -129,6 +137,7 @@ const normalizedRisk = (
           );
     return clamp01(0.65 + exposedDistance / 30);
   }
+  if (safety.forecast === "safe") return 0;
   if (safety.forecast === "unbound") return 0.62;
   return clamp01(0.18 + safety.risk / 320);
 };
@@ -202,17 +211,19 @@ const correctionFor = (
   );
   const circularSpeed = Math.sqrt(input.gravityMu / radius);
   const innerRisk =
+    radius < tuning.innerGuardRadius ||
     input.safety.forecast === "inner-risk" ||
     input.safety.actualZone === "inner-exposed" ||
     input.safety.actualZone === "collision";
   const outerRisk =
+    radius > tuning.outerGuardRadius ||
     input.safety.forecast === "outer-risk" ||
     input.safety.forecast === "unbound" ||
     input.safety.actualZone === "outer-exposed";
   const guardDepth =
-    input.safety.actualZone === "inner-exposed"
+    innerRisk
       ? Math.max(0, tuning.innerGuardRadius - radius)
-      : input.safety.actualZone === "outer-exposed"
+      : outerRisk
         ? Math.max(0, radius - tuning.outerGuardRadius)
         : 0;
   const guardRadialTarget =
@@ -334,7 +345,11 @@ export const advanceOrbitGuardrail = (
     };
   }
 
+  const corridorExposed =
+    radius < tuning.innerGuardRadius ||
+    radius > tuning.outerGuardRadius;
   const actualExposed =
+    corridorExposed ||
     input.safety.actualZone === "inner-exposed" ||
     input.safety.actualZone === "outer-exposed" ||
     input.safety.actualZone === "collision";

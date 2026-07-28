@@ -124,6 +124,29 @@ describe("orbit guardrail", () => {
     ).toBeLessThanOrEqual(10 + 1e-9);
   });
 
+  it("guards the playable corridor before the old danger boundary", () => {
+    const position = { x: 195, y: 0, z: 0 };
+    const velocity = { x: 2, y: 0, z: 9 };
+    const snapshot = safety(position, velocity);
+    expect(snapshot.actualZone).toBe("nominal");
+
+    const result = advanceOrbitGuardrail(
+      createOrbitGuardrailState(),
+      {
+        deltaSeconds: 0.1,
+        elapsedSeconds: 2,
+        position,
+        velocity,
+        safety: snapshot,
+        gravityMu: DEFAULT_ORBIT_HOOK_CONFIG.gravityMu,
+        earthCollisionRadius: 101.75,
+      },
+    );
+
+    expect(result.state.phase).toBe("guard");
+    expect(result.correctedVelocity.x).toBeLessThan(velocity.x);
+  });
+
   it("rescues an imminent collision onto the inner activity radius", () => {
     const position = { x: 102, y: 0, z: 0 };
     const velocity = { x: -4, y: 0, z: 2 };
@@ -150,13 +173,13 @@ describe("orbit guardrail", () => {
     );
   });
 
-  it("rescues an outer exposure after the guard timer expires", () => {
+  it("rescues an outer exposure within one second", () => {
     const position = { x: 244, y: 0, z: 0 };
     const velocity = { x: 8, y: 0, z: 8 };
     const state = {
       ...createOrbitGuardrailState(),
       phase: "guard" as const,
-      phaseElapsedSeconds: 4.45,
+      phaseElapsedSeconds: 0.75,
     };
     const result = advanceOrbitGuardrail(state, {
       deltaSeconds: 0.1,

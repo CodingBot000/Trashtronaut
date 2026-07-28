@@ -84,14 +84,14 @@ export interface CollectOrbitBodyOptions {
   /**
    * Physical merges conserve total linear momentum. Arcade consumption can
    * instead preserve the collector's exact pre-consumption velocity, or damp
-   * the merged velocity relative to the collected item's orbital motion so
-   * the intake reads as a heavy collision without erasing the orbit baseline.
+   * its incoming velocity relative to the collected item's orbital motion so
+   * the intake reads as an impact without breaking the next movement beat.
    */
   readonly velocityMode?: CollectionVelocityMode;
   /**
-   * Portion of the post-merge velocity relative to the item that survives a
-   * damped impact. Zero matches the item's velocity; one is an ordinary
-   * momentum-conserving merge.
+   * Portion of the collector's pre-impact velocity relative to the item that
+   * survives a damped impact. Zero matches the item's velocity; one preserves
+   * the collector's incoming velocity.
    */
   readonly impactRelativeVelocityRetention?: number;
 }
@@ -409,7 +409,7 @@ export const collectOrbitBody = (
         ? addVector3(
             item.velocity,
             scaleVector3(
-              subtractVector3(momentumVelocity, item.velocity),
+              subtractVector3(collector.velocity, item.velocity),
               requireUnitInterval(
                 options.impactRelativeVelocityRetention ?? 0.75,
                 "impactRelativeVelocityRetention",
