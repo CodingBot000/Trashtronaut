@@ -61,6 +61,9 @@ export interface OrbitGuardrailState {
   readonly rescueProtectionRemainingSeconds: number;
   readonly rescueCount: number;
   readonly lastRescueAtSeconds: number | null;
+  readonly boundaryRedirectCount: number;
+  readonly lastBoundaryRedirectAtSeconds: number | null;
+  readonly lastBoundaryRedirectSide: "inner" | "outer" | null;
 }
 
 export interface OrbitGuardrailInput {
@@ -80,10 +83,19 @@ export interface OrbitGuardrailRescue {
   readonly targetRadius: number;
 }
 
+export interface OrbitBoundaryRedirect {
+  readonly position: Vector3;
+  readonly velocity: Vector3;
+  readonly boundaryRadius: number;
+  readonly side: "inner" | "outer";
+  readonly redirectedOutwardMotion: boolean;
+}
+
 export interface AdvanceOrbitGuardrailResult {
   readonly state: OrbitGuardrailState;
   readonly correctedVelocity: Vector3;
   readonly rescue: OrbitGuardrailRescue | null;
+  readonly boundaryRedirect: OrbitBoundaryRedirect | null;
 }
 
 const requireFiniteNonNegative = (
@@ -277,12 +289,64 @@ const correctionFor = (
     requestedMagnitude <= maximumDelta || requestedMagnitude <= EPSILON
       ? requestedDelta
       : scaleVector3(requestedDelta, maximumDelta / requestedMagnitude);
+  const inputSpeed = magnitudeVector3(input.velocity);
+  const redirectedVelocity = addVector3(input.velocity, appliedDelta);
+  const redirectedSpeed = magnitudeVector3(redirectedVelocity);
+  const velocity =
+    inputSpeed <= EPSILON || redirectedSpeed <= EPSILON
+      ? redirectedVelocity
+      : scaleVector3(redirectedVelocity, inputSpeed / redirectedSpeed);
+  const speedPreservingDelta = subtractVector3(
+    velocity,
+    input.velocity,
+  );
   return {
-    velocity: addVector3(input.velocity, appliedDelta),
+    velocity,
     acceleration:
       input.deltaSeconds <= EPSILON
         ? ZERO_VECTOR_3
-        : scaleVector3(appliedDelta, 1 / input.deltaSeconds),
+        : scaleVector3(
+            speedPreservingDelta,
+            1 / input.deltaSeconds,
+          ),
+  };
+};
+
+const boundaryRedirectFor = (
+  input: OrbitGuardrailInput,
+  tuning: OrbitGuardrailTuning,
+): OrbitBoundaryRedirect | null => {
+  const radius = magnitudeVector3(input.position);
+  const side =
+    radius < tuning.innerGuardRadius
+      ? "inner"
+      : radius > tuning.outerGuardRadius
+        ? "outer"
+        : null;
+  if (side === null || radius <= EPSILON) return null;
+
+  const radial = normalizeVector3(input.position);
+  const radialSpeed = dotVector3(input.velocity, radial);
+  const redirectedOutwardMotion =
+    side === "inner" ? radialSpeed < 0 : radialSpeed > 0;
+  const speed = magnitudeVector3(input.velocity);
+  const velocity =
+    redirectedOutwardMotion && speed > EPSILON
+      ? scaleVector3(
+          tangentDirectionFor(input.position, input.velocity),
+          speed,
+        )
+      : { ...input.velocity };
+  const boundaryRadius =
+    side === "inner"
+      ? tuning.innerGuardRadius
+      : tuning.outerGuardRadius;
+  return {
+    position: scaleVector3(radial, boundaryRadius),
+    velocity,
+    boundaryRadius,
+    side,
+    redirectedOutwardMotion,
   };
 };
 
@@ -295,6 +359,9 @@ export const createOrbitGuardrailState = (): OrbitGuardrailState => ({
   rescueProtectionRemainingSeconds: 0,
   rescueCount: 0,
   lastRescueAtSeconds: null,
+  boundaryRedirectCount: 0,
+  lastBoundaryRedirectAtSeconds: null,
+  lastBoundaryRedirectSide: null,
 });
 
 export const advanceOrbitGuardrail = (
@@ -342,6 +409,7 @@ export const advanceOrbitGuardrail = (
       },
       correctedVelocity: input.velocity,
       rescue: null,
+      boundaryRedirect: null,
     };
   }
 
@@ -364,13 +432,11 @@ export const advanceOrbitGuardrail = (
     nextPhase === state.phase
       ? state.phaseElapsedSeconds + deltaSeconds
       : deltaSeconds;
-  const rescueRequired =
+  const collisionRescueRequired =
     input.safety.actualZone === "collision" ||
-    collisionLookAhead <= tuning.rescueCollisionLookAheadSeconds ||
-    (nextPhase === "guard" &&
-      phaseElapsedSeconds >= tuning.rescueAfterSeconds);
+    collisionLookAhead <= tuning.rescueCollisionLookAheadSeconds;
 
-  if (rescueRequired) {
+  if (collisionRescueRequired) {
     const rescue = rescueOrbit(
       input.position,
       input.velocity,
@@ -380,6 +446,7 @@ export const advanceOrbitGuardrail = (
     releaseGraceRemaining = 0;
     return {
       state: {
+        ...state,
         phase: "rescue",
         phaseElapsedSeconds: 0,
         risk: 1,
@@ -392,6 +459,57 @@ export const advanceOrbitGuardrail = (
       },
       correctedVelocity: rescue.velocity,
       rescue,
+      boundaryRedirect: null,
+    };
+  }
+
+  const boundaryRedirect = boundaryRedirectFor(input, tuning);
+  if (boundaryRedirect !== null) {
+    return {
+      state: {
+        ...state,
+        phase: "guard",
+        phaseElapsedSeconds,
+        risk: normalizedRisk(input.safety, tuning),
+        correctionAcceleration: ZERO_VECTOR_3,
+        releaseGraceRemainingSeconds: 0,
+        rescueProtectionRemainingSeconds: 0,
+        boundaryRedirectCount: state.boundaryRedirectCount + 1,
+        lastBoundaryRedirectAtSeconds: input.elapsedSeconds,
+        lastBoundaryRedirectSide: boundaryRedirect.side,
+      },
+      correctedVelocity: boundaryRedirect.velocity,
+      rescue: null,
+      boundaryRedirect,
+    };
+  }
+
+  const timedRescueRequired =
+    nextPhase === "guard" &&
+    phaseElapsedSeconds >= tuning.rescueAfterSeconds;
+  if (timedRescueRequired) {
+    const rescue = rescueOrbit(
+      input.position,
+      input.velocity,
+      input.gravityMu,
+      tuning,
+    );
+    return {
+      state: {
+        ...state,
+        phase: "rescue",
+        phaseElapsedSeconds: 0,
+        risk: 1,
+        correctionAcceleration: ZERO_VECTOR_3,
+        releaseGraceRemainingSeconds: 0,
+        rescueProtectionRemainingSeconds:
+          tuning.rescueProtectionSeconds,
+        rescueCount: state.rescueCount + 1,
+        lastRescueAtSeconds: input.elapsedSeconds,
+      },
+      correctedVelocity: rescue.velocity,
+      rescue,
+      boundaryRedirect: null,
     };
   }
 
@@ -408,6 +526,7 @@ export const advanceOrbitGuardrail = (
       },
       correctedVelocity: input.velocity,
       rescue: null,
+      boundaryRedirect: null,
     };
   }
 
@@ -428,5 +547,6 @@ export const advanceOrbitGuardrail = (
     },
     correctedVelocity: correction.velocity,
     rescue: null,
+    boundaryRedirect: null,
   };
 };

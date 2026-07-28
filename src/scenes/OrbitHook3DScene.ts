@@ -330,13 +330,19 @@ const resolveAssemblyTestMode = (): AssemblyTestMode => {
     : "none";
 };
 
-type OrbitGuardrailTestMode = "none" | "inner" | "outer";
+type OrbitGuardrailTestMode =
+  | "none"
+  | "inner"
+  | "outer"
+  | "collision";
 
 const resolveOrbitGuardrailTestMode = (): OrbitGuardrailTestMode => {
   const requested = new URLSearchParams(window.location.search).get(
     "guardTest",
   );
-  return requested === "inner" || requested === "outer"
+  return requested === "inner" ||
+    requested === "outer" ||
+    requested === "collision"
     ? requested
     : "none";
 };
@@ -3046,6 +3052,19 @@ export class OrbitHook3DScene implements SceneScreen {
                   this.orbitGuardrailState.lastRescueAtSeconds,
                   3,
                 ),
+          boundaryRedirectCount:
+            this.orbitGuardrailState.boundaryRedirectCount,
+          lastBoundaryRedirectAtS:
+            this.orbitGuardrailState
+                .lastBoundaryRedirectAtSeconds === null
+              ? null
+              : round(
+                  this.orbitGuardrailState
+                    .lastBoundaryRedirectAtSeconds,
+                  3,
+                ),
+          lastBoundaryRedirectSide:
+            this.orbitGuardrailState.lastBoundaryRedirectSide,
         },
         recoveryAnchor: this.recoveryAnchorState(),
       },
@@ -3576,9 +3595,13 @@ export class OrbitHook3DScene implements SceneScreen {
     const outward = normalizeVector3(player.position);
     const tangent = normalizeVector3(player.velocity);
     const radius =
-      this.orbitGuardrailTestMode === "inner" ? 102 : 244;
+      this.orbitGuardrailTestMode === "inner"
+        ? 115
+        : this.orbitGuardrailTestMode === "collision"
+          ? 102
+          : 244;
     const radialSpeed =
-      this.orbitGuardrailTestMode === "inner" ? -4 : 8;
+      this.orbitGuardrailTestMode === "outer" ? 8 : -4;
     const testPlayer: OrbitBody3D = {
       ...player,
       position: scaleVector3(outward, radius),
@@ -3846,6 +3869,26 @@ export class OrbitHook3DScene implements SceneScreen {
     );
     this.guardrailReleaseGraceTriggered = false;
     this.orbitGuardrailState = result.state;
+
+    if (result.boundaryRedirect !== null) {
+      const redirectedPlayer: OrbitBody3D = {
+        ...player,
+        position: result.boundaryRedirect.position,
+        velocity: result.boundaryRedirect.velocity,
+      };
+      this.simulation = {
+        ...this.simulation,
+        bodies: this.simulation.bodies.map((body) =>
+          body.id === PLAYER_ID ? redirectedPlayer : body,
+        ),
+      };
+      this.dangerExposureS = 0;
+      this.previousOrbitRisk = null;
+      this.orbitSafety = this.calculateCurrentOrbitSafety(null);
+      this.lastTransition =
+        `orbit-boundary-glide:${result.boundaryRedirect.side}`;
+      return;
+    }
 
     if (result.rescue !== null) {
       this.pointerHeld = false;
@@ -7825,13 +7868,13 @@ export class OrbitHook3DScene implements SceneScreen {
       `;
     } else if (this.orbitGuardrailState.phase === "guard") {
       this.hudStatus.innerHTML = `
-        <strong>ORBIT GUARD · 경계 복귀 중</strong>
-        <span>위험 방향 속도를 제한하고 안전한 접선 속도를 복구합니다. N₂로 더 빠르게 빠져나올 수 있습니다.</span>
+        <strong>ORBIT GUARD · 경계 활주 중</strong>
+        <span>총속도는 유지하면서 이탈 방향만 궤도 경계의 접선 방향으로 돌립니다.</span>
       `;
     } else if (this.orbitGuardrailState.phase === "assist") {
       this.hudStatus.innerHTML = `
-        <strong>ORBIT ASSIST · 위험 궤도 완화 중</strong>
-        <span>약한 보정만 적용됩니다. 갈고리 또는 N₂로 활동 띠를 향해 직접 조정하세요.</span>
+        <strong>ORBIT ASSIST · 방향 보정 중</strong>
+        <span>속력을 줄이지 않고 이탈 방향만 서서히 안전한 궤도 방향으로 돌립니다.</span>
       `;
     } else if (
       this.orbitSafety.recoveryPhase === "committed" &&

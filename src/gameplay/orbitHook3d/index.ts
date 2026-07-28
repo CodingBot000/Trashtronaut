@@ -142,6 +142,7 @@ export {
   advanceOrbitGuardrail,
   createOrbitGuardrailState,
   type AdvanceOrbitGuardrailResult,
+  type OrbitBoundaryRedirect,
   type OrbitGuardrailInput,
   type OrbitGuardrailPhase,
   type OrbitGuardrailRescue,

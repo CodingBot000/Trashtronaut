@@ -76,6 +76,10 @@ describe("orbit guardrail", () => {
       magnitudeVector3(result.state.correctionAcceleration),
     ).toBeLessThanOrEqual(3 + 1e-9);
     expect(result.correctedVelocity.x).toBeLessThan(velocity.x);
+    expect(magnitudeVector3(result.correctedVelocity)).toBeCloseTo(
+      magnitudeVector3(velocity),
+      10,
+    );
   });
 
   it("honors release grace in the nominal zone", () => {
@@ -100,7 +104,7 @@ describe("orbit guardrail", () => {
     expect(result.correctedVelocity).toEqual(velocity);
   });
 
-  it("guards an exposed outer radius without reversing tangential motion", () => {
+  it("redirects an outer escape onto the boundary without losing speed", () => {
     const position = { x: 244, y: 0, z: 0 };
     const velocity = { x: 8, y: 0, z: 8 };
     const result = advanceOrbitGuardrail(
@@ -117,11 +121,17 @@ describe("orbit guardrail", () => {
     );
 
     expect(result.state.phase).toBe("guard");
-    expect(result.correctedVelocity.x).toBeLessThan(velocity.x);
+    expect(result.boundaryRedirect?.side).toBe("outer");
+    expect(result.boundaryRedirect?.boundaryRadius).toBe(190);
+    expect(result.boundaryRedirect?.position.x).toBeCloseTo(190, 10);
+    expect(result.correctedVelocity.x).toBeCloseTo(0, 10);
     expect(result.correctedVelocity.z).toBeGreaterThan(0);
-    expect(
-      magnitudeVector3(result.state.correctionAcceleration),
-    ).toBeLessThanOrEqual(10 + 1e-9);
+    expect(magnitudeVector3(result.correctedVelocity)).toBeCloseTo(
+      magnitudeVector3(velocity),
+      10,
+    );
+    expect(result.state.boundaryRedirectCount).toBe(1);
+    expect(result.rescue).toBeNull();
   });
 
   it("guards the playable corridor before the old danger boundary", () => {
@@ -144,7 +154,58 @@ describe("orbit guardrail", () => {
     );
 
     expect(result.state.phase).toBe("guard");
-    expect(result.correctedVelocity.x).toBeLessThan(velocity.x);
+    expect(result.boundaryRedirect?.position.x).toBeCloseTo(190, 10);
+    expect(result.correctedVelocity.x).toBeCloseTo(0, 10);
+    expect(magnitudeVector3(result.correctedVelocity)).toBeCloseTo(
+      magnitudeVector3(velocity),
+      10,
+    );
+  });
+
+  it("redirects an inner fall onto the inner boundary without losing speed", () => {
+    const position = { x: 115, y: 0, z: 0 };
+    const velocity = { x: -6, y: 0, z: 8 };
+    const result = advanceOrbitGuardrail(
+      createOrbitGuardrailState(),
+      {
+        deltaSeconds: 0.1,
+        elapsedSeconds: 2,
+        position,
+        velocity,
+        safety: safety(position, velocity),
+        gravityMu: DEFAULT_ORBIT_HOOK_CONFIG.gravityMu,
+        earthCollisionRadius: 101.75,
+      },
+    );
+
+    expect(result.boundaryRedirect?.side).toBe("inner");
+    expect(result.boundaryRedirect?.position.x).toBeCloseTo(120, 10);
+    expect(result.correctedVelocity.x).toBeCloseTo(0, 10);
+    expect(result.correctedVelocity.z).toBeGreaterThan(0);
+    expect(magnitudeVector3(result.correctedVelocity)).toBeCloseTo(10, 10);
+  });
+
+  it("preserves a high grapple-speed escape while turning it onto the rail", () => {
+    const position = { x: 191, y: 0, z: 0 };
+    const velocity = { x: 30, y: 0, z: 40 };
+    const result = advanceOrbitGuardrail(
+      createOrbitGuardrailState(),
+      {
+        deltaSeconds: 1 / 60,
+        elapsedSeconds: 3,
+        position,
+        velocity,
+        safety: safety(position, velocity),
+        gravityMu: DEFAULT_ORBIT_HOOK_CONFIG.gravityMu,
+        earthCollisionRadius: 101.75,
+      },
+    );
+
+    expect(result.boundaryRedirect?.side).toBe("outer");
+    expect(result.correctedVelocity.x).toBeCloseTo(0, 10);
+    expect(result.correctedVelocity.z).toBeGreaterThan(0);
+    expect(magnitudeVector3(result.correctedVelocity)).toBeCloseTo(50, 10);
+    expect(result.rescue).toBeNull();
   });
 
   it("rescues an imminent collision onto the inner activity radius", () => {
@@ -173,7 +234,7 @@ describe("orbit guardrail", () => {
     );
   });
 
-  it("rescues an outer exposure within one second", () => {
+  it("keeps an ordinary outer exposure on the rail instead of rescuing", () => {
     const position = { x: 244, y: 0, z: 0 };
     const velocity = { x: 8, y: 0, z: 8 };
     const state = {
@@ -191,9 +252,13 @@ describe("orbit guardrail", () => {
       earthCollisionRadius: 101.75,
     });
 
-    expect(result.state.phase).toBe("rescue");
-    expect(result.rescue?.targetRadius).toBe(185);
-    expect(magnitudeVector3(result.rescue!.position)).toBeCloseTo(185, 9);
-    expect(result.rescue!.velocity.z).toBeGreaterThan(0);
+    expect(result.state.phase).toBe("guard");
+    expect(result.rescue).toBeNull();
+    expect(result.boundaryRedirect?.side).toBe("outer");
+    expect(result.boundaryRedirect?.boundaryRadius).toBe(190);
+    expect(magnitudeVector3(result.correctedVelocity)).toBeCloseTo(
+      magnitudeVector3(velocity),
+      10,
+    );
   });
 });
