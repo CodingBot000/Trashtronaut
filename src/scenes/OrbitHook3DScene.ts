@@ -8741,7 +8741,6 @@ export class OrbitHook3DScene implements SceneScreen {
         <button class="hud-button" data-view>V · 시점 전환</button>
         <button class="hud-button" data-camera>C · 기본 시점</button>
         <button class="hud-button" data-restart>R · 재시작</button>
-        <button class="hud-button" data-2d>2D 모드</button>
         <button class="hud-button" data-menu>메뉴</button>
       </div>
       <div class="orbit-hook-debug-tools">
@@ -8963,7 +8962,6 @@ export class OrbitHook3DScene implements SceneScreen {
       layer.querySelector<HTMLButtonElement>("[data-camera]");
     const cycleView =
       layer.querySelector<HTMLButtonElement>("[data-view]");
-    const mode2d = layer.querySelector<HTMLButtonElement>("[data-2d]");
     const menu = layer.querySelector<HTMLButtonElement>("[data-menu]");
     const screenshotButton =
       layer.querySelector<HTMLButtonElement>("[data-screenshot]");
@@ -9013,7 +9011,6 @@ export class OrbitHook3DScene implements SceneScreen {
       !restart ||
       !resetCamera ||
       !cycleView ||
-      !mode2d ||
       !menu ||
       !screenshotButton ||
       !timeLimitButton ||
@@ -9043,7 +9040,6 @@ export class OrbitHook3DScene implements SceneScreen {
     const cancelScreenshot = (): void => {
       this.closeScreenshotPreview("idle");
     };
-    const go2d = (): void => void this.services.navigate("orbit-2d");
     const goMenu = (): void => void this.services.navigate("menu");
     const primaryAction = (): void => {
       if (this.paused) {
@@ -9113,7 +9109,6 @@ export class OrbitHook3DScene implements SceneScreen {
     timeLimitButton.addEventListener("click", toggleTimeLimit);
     screenshotSave.addEventListener("click", saveScreenshot);
     screenshotCancel.addEventListener("click", cancelScreenshot);
-    mode2d.addEventListener("click", go2d);
     menu.addEventListener("click", goMenu);
     modalMenu.addEventListener("click", goMenu);
     modalPrimary.addEventListener("click", primaryAction);
@@ -9137,7 +9132,6 @@ export class OrbitHook3DScene implements SceneScreen {
       () => screenshotSave.removeEventListener("click", saveScreenshot),
       () =>
         screenshotCancel.removeEventListener("click", cancelScreenshot),
-      () => mode2d.removeEventListener("click", go2d),
       () => menu.removeEventListener("click", goMenu),
       () => modalMenu.removeEventListener("click", goMenu),
       () => modalPrimary.removeEventListener("click", primaryAction),
