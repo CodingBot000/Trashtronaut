@@ -999,7 +999,7 @@ button {
 .orbit-hook-modules {
   position: absolute;
   z-index: 5;
-  right: calc(clamp(16px, 2.2vw, 30px) + 232px);
+  right: clamp(16px, 2.2vw, 30px);
   top: 174px;
   display: grid;
   gap: 5px;

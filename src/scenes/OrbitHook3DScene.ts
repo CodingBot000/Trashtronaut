@@ -8006,7 +8006,7 @@ export class OrbitHook3DScene implements SceneScreen {
       ["central-core", "CORE"],
     ] as const;
     this.hudModules.innerHTML = `
-      <span>MIL MODULES</span>
+      <span>MILITARY MODULES</span>
       <div>${moduleSlots
         .map(
           ([id, label]) =>
