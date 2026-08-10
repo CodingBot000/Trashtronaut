@@ -13,9 +13,6 @@ coverage/
 !.env.example
 .vercel/
 
-# Project documentation (kept local only)
-docs/
-
 # OS and editor files
 .DS_Store
 .idea/

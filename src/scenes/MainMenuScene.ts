@@ -17,6 +17,8 @@ import type {
   ScreenServices,
 } from "../app/SceneScreen";
 
+const SHOW_2D_PROTOTYPE_SELECTION = false;
+
 export class MainMenuScene implements SceneScreen {
   readonly scene: Scene;
   private readonly earth: EarthVisual;
@@ -83,12 +85,19 @@ export class MainMenuScene implements SceneScreen {
           label: "3D 궤도 모드",
           primary: true,
         },
-        {
-          route: "orbit-2d",
-          label: "2D 프로토타입",
-          primary: false,
-        },
+        ...(SHOW_2D_PROTOTYPE_SELECTION
+          ? [
+              {
+                route: "orbit-2d",
+                label: "2D 프로토타입",
+                primary: false,
+              },
+            ]
+          : []),
       ],
+      hiddenPrototypes: SHOW_2D_PROTOTYPE_SELECTION
+        ? []
+        : ["orbit-2d"],
       settings: this.services.settings,
       renderer: this.services.runtime.renderer,
       visual: {
@@ -127,9 +136,13 @@ export class MainMenuScene implements SceneScreen {
           <button class="primary-button" data-start data-start-3d>
             3D 추격 궤도 진입
           </button>
-          <button class="secondary-button" data-start-2d>
-            2D 프로토타입
-          </button>
+          ${
+            SHOW_2D_PROTOTYPE_SELECTION
+              ? `<button class="secondary-button" data-start-2d>
+                  2D 프로토타입
+                </button>`
+              : ""
+          }
         </div>
         <section class="menu-settings" aria-label="게임 설정">
           <label>
@@ -168,7 +181,7 @@ export class MainMenuScene implements SceneScreen {
     const quality = layer.querySelector<HTMLSelectElement>("[data-quality]");
     const mute = layer.querySelector<HTMLButtonElement>("[data-mute]");
     const voice = layer.querySelector<HTMLButtonElement>("[data-voice]");
-    if (!start3d || !start2d || !quality || !mute || !voice) {
+    if (!start3d || !quality || !mute || !voice) {
       throw new Error("Menu controls were not created");
     }
 
@@ -205,14 +218,14 @@ export class MainMenuScene implements SceneScreen {
       if (event.key === "Enter") start3dGame();
     };
     start3d.addEventListener("click", start3dGame);
-    start2d.addEventListener("click", start2dGame);
+    start2d?.addEventListener("click", start2dGame);
     quality.addEventListener("change", changeQuality);
     mute.addEventListener("click", toggleMute);
     voice.addEventListener("click", toggleVoice);
     window.addEventListener("keydown", keyboard);
     this.disposers.push(
       () => start3d.removeEventListener("click", start3dGame),
-      () => start2d.removeEventListener("click", start2dGame),
+      () => start2d?.removeEventListener("click", start2dGame),
       () => quality.removeEventListener("change", changeQuality),
       () => mute.removeEventListener("click", toggleMute),
       () => voice.removeEventListener("click", toggleVoice),
