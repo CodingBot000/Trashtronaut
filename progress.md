@@ -1,5 +1,13 @@
 Original prompt: docs/init/Orbit_Clump_MVP_Development_Plan_BabylonJS_KO.md 문서 있어 보고 개발진행해줘
 
+- 게임대회 제출 자료의 기반으로 `ai활용기술문서.md`를 추가함. AI 활용
+  기술 설명 항목은 후속 작성을 위한 자리표시자로 두고, 외부 에셋 항목에는
+  실제 지구 렌더링에 사용한 NASA 주간·야간·구름 이미지, 가공 방식,
+  KTX-Software와 Babylon.js KTX2 decoder의 출처·라이선스를 정리함.
+- `ai활용기술문서.md`의 AI 활용 기술 설명을 완성함. ChatGPT·Codex·개발자
+  역할, 문서화→모듈 구현→자동 테스트→플레이 피드백의 반복 구조, 대표
+  프롬프트 요약, 검증 방법과 제출 문서 연결을 대회 설명용으로 정리함.
+
 # ORBIT CLUMP 개발 진행
 
 ## 2026-07-25

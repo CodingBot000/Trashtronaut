@@ -51,4 +51,4 @@ npm run dev
 
 ## 플레이 영상 링크
 
-
+[https://www.loom.com/share/bb2d2e262ade4b609f7ec46343c8b39e](https://www.loom.com/share/bb2d2e262ade4b609f7ec46343c8b39e)
