@@ -75,3 +75,11 @@ https://www.nasa.gov/nasa-brand-center/images-and-media/
 - 구성: 게임 디버그·향후 타깃 API 검증용 주요 도시 34곳
 - 데이터: 공개적으로 알려진 위도·경도 사실값을 프로젝트에서 직접 선별
 - 런타임 지도·도시 API 호출 없음
+
+## Astronaut model (unused)
+
+- 파일: `public/assets/models/astronaut.glb`
+- 원본: 프로젝트 소유자가 제공한 Meshy T-포즈 우주비행사 모델
+- 상태: 지운 Stage 1에서 쓰던 모델이며 현재 코드는 불러오지 않음
+- SHA-256:
+  `121187c2f4a0a5f0471c86cf28f2615c90567fe2d7e99b6bd1abc752c8fd5b50`

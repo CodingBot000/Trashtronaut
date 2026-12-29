@@ -1,12 +1,6 @@
 # ORBIT CLUMP(가제) 게임 기획 상세문서
 
-> [!WARNING]
-> **LEGACY / 참고 전용 문서.** 이 문서는 폐기 전의 우주인·추진기·부착
-> 덩어리 기획을 기록한다. 현재 게임 정의는
-> [리디자인 GDD](../Trashtronaut_Orbit_Hook_Redesign_GDD_KO.md), 구현
-> 순서는
-> [3D 카메라·궤도 개발계획서](../Trashtronaut_3D_Camera_Orbit_Tuning_Development_Plan_KO.md)를
-> 기준으로 한다.
+> **폐기한 첫 기획입니다. 새 작업 지시가 아닙니다.** 우주인이 물건을 몸에 붙여 그 반작용으로 움직이는 게임이었고, 지금은 지구를 공전하며 갈고리로 움직이는 게임으로 바뀌었습니다. 이 기획으로 만든 Stage 1 코드는 2026-12-30에 지웠습니다. 현재 규칙은 [현행 기획서](../Trashtronaut_GDD_KO.md)에 있고, 본문에 나오는 `Orbit_Clump_MVP_Development_Plan_BabylonJS_KO.md`는 Git 기록에만 있습니다.
 
 - 문서 버전: 0.9
 - 작성 기준일: 2026-07-25
